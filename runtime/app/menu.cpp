@@ -330,6 +330,11 @@ void Menu::update(MenuModel& m) {
   block_gamepad_while_capturing(m);
   ImGui_ImplSDLGPU3_NewFrame();
   ImGui_ImplSDL3_NewFrame();
+  if (display_width_ > 0.0f) {
+    ImGuiIO& xr_io = ImGui::GetIO();
+    xr_io.DisplaySize = ImVec2(display_width_, display_height_);
+    xr_io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
+  }
   const ImGuiIO& io = ImGui::GetIO();
   // The menu grows with the window, like the game's own picture.
   const float scale = std::clamp(io.DisplaySize.y / 720.0f, 0.75f, 4.0f);

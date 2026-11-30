@@ -152,6 +152,12 @@ Renderer::~Renderer() {
   poll_reads(true);
   for (SDL_GPUTransferBuffer* b : read_buffers_) SDL_ReleaseGPUTransferBuffer(device_, b);
   if (window_) SDL_ReleaseWindowFromGPUDevice(device_, window_);
+  if (xr_sink_) {
+    xr_deliver(true);
+    for (XrSlot& slot : xr_slots_)
+      if (slot.transfer) SDL_ReleaseGPUTransferBuffer(device_, slot.transfer);
+    if (xr_texture_) SDL_ReleaseGPUTexture(device_, xr_texture_);
+  }
   SDL_DestroyGPUDevice(device_);
 }
 
@@ -211,6 +217,23 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
     window_ = window;
     SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);
   }
+  if (xr_sink_) {
+    SDL_GPUTextureCreateInfo t{};
+    t.type = SDL_GPU_TEXTURETYPE_2D;
+    t.format = kColorFormat;
+    t.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    t.width = xr_width_;
+    t.height = xr_height_;
+    t.layer_count_or_depth = 1;
+    t.num_levels = 1;
+    xr_texture_ = SDL_CreateGPUTexture(device_, &t);
+    SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, xr_width_ * xr_height_ * 4, 0};
+    for (XrSlot& slot : xr_slots_) slot.transfer = SDL_CreateGPUTransferBuffer(device_, &info);
+    if (!xr_texture_ || !xr_slots_[kXrSlots - 1].transfer) {
+      *error = std::string("could not create the headset's image: ") + SDL_GetError();
+      return false;
+    }
+  }
   set_scale(scale);
   if (!resize_efb(gx::kEfbWidth)) {
     *error = std::string("could not create the EFB: ") + SDL_GetError();
@@ -267,9 +290,10 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
   copy_pipeline_ = fullscreen_pipeline(copy_fs_, kColorFormat);
   capture_pipeline_ = fullscreen_pipeline(blit_fs_, kColorFormat);
   if (window_) present_pipeline_ = fullscreen_pipeline(blit_fs_, SDL_GetGPUSwapchainTextureFormat(device_, window_));
+  else if (xr_sink_) present_pipeline_ = fullscreen_pipeline(blit_fs_, kColorFormat);
   read_color_pipeline_ = fullscreen_pipeline(sample_fs_, kColorFormat);
   read_depth_pipeline_ = fullscreen_pipeline(sample_fs_, SDL_GPU_TEXTUREFORMAT_R32_FLOAT);
-  if (!copy_pipeline_ || !capture_pipeline_ || (window_ && !present_pipeline_) || !read_color_pipeline_ ||
+  if (!copy_pipeline_ || !capture_pipeline_ || ((window_ || xr_sink_) && !present_pipeline_) || !read_color_pipeline_ ||
       !read_depth_pipeline_) {
     *error = std::string("could not create pipelines: ") + SDL_GetError();
     return false;
@@ -308,6 +332,7 @@ void Renderer::set_vsync(bool vsync) {
 }
 
 u32 Renderer::window_format() const {
+  if (xr_sink_) return static_cast<u32>(kColorFormat);
   return window_ ? static_cast<u32>(SDL_GetGPUSwapchainTextureFormat(device_, window_)) : SDL_GPU_TEXTUREFORMAT_INVALID;
 }
 
@@ -678,10 +703,16 @@ void Renderer::copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c) {
 void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect) {
   SDL_GPUTexture* swapchain = nullptr;
   Uint32 sw = 0, sh = 0;
-  os::g_main_activity.set("waiting for the window's next image");
-  const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window_, &swapchain, &sw, &sh);
-  os::g_main_activity.set("drawing a frame");
-  if (!acquired || !swapchain) return;
+  if (xr_sink_) {
+    swapchain = xr_texture_;
+    sw = xr_width_;
+    sh = xr_height_;
+  } else {
+    os::g_main_activity.set("waiting for the window's next image");
+    const bool acquired = SDL_WaitAndAcquireGPUSwapchainTexture(cmd, window_, &swapchain, &sw, &sh);
+    os::g_main_activity.set("drawing a frame");
+    if (!acquired || !swapchain) return;
+  }
   if (overlay_) overlay_->prepare(cmd);
   SDL_GPUColorTargetInfo target{};
   target.texture = swapchain;
@@ -707,10 +738,57 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
   }
   if (overlay_) overlay_->draw(cmd, pass);
   SDL_EndGPURenderPass(pass);
+  if (xr_sink_) xr_download(cmd);
+}
+
+void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
+  // The slot's previous download, if it is still in flight, goes first.
+  XrSlot& slot = xr_slots_[xr_next_];
+  if (slot.fence) {
+    SDL_GPUFence* raw = slot.fence.get();
+    SDL_WaitForGPUFences(device_, true, &raw, 1);
+    xr_deliver(false);
+  }
+  SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+  SDL_GPUTextureRegion src{};
+  src.texture = xr_texture_;
+  src.w = xr_width_;
+  src.h = xr_height_;
+  src.d = 1;
+  SDL_GPUTextureTransferInfo dst{slot.transfer, 0, xr_width_, xr_height_};
+  SDL_DownloadFromGPUTexture(copy, &src, &dst);
+  SDL_EndGPUCopyPass(copy);
+  slot.serial = ++xr_serial_;
+  xr_recorded_ = xr_next_;
+  xr_next_ = (xr_next_ + 1) % kXrSlots;
+}
+
+void Renderer::xr_fenced(std::shared_ptr<SDL_GPUFence> fence) {
+  if (xr_recorded_ < 0) return;
+  xr_slots_[xr_recorded_].fence = std::move(fence);
+  xr_recorded_ = -1;
+}
+
+void Renderer::xr_deliver(bool wait_all) {
+  // The finished downloads, oldest first; only the newest is handed on.
+  XrSlot* newest = nullptr;
+  for (XrSlot& slot : xr_slots_) {
+    if (!slot.fence) continue;
+    SDL_GPUFence* raw = slot.fence.get();
+    if (wait_all) SDL_WaitForGPUFences(device_, true, &raw, 1);
+    else if (!SDL_QueryGPUFence(device_, raw)) continue;
+    slot.fence.reset();
+    if (!newest || slot.serial > newest->serial) newest = &slot;
+  }
+  if (!newest) return;
+  if (const void* p = SDL_MapGPUTransferBuffer(device_, newest->transfer, false)) {
+    xr_sink_(static_cast<const u8*>(p), xr_width_, xr_height_);
+    SDL_UnmapGPUTransferBuffer(device_, newest->transfer);
+  }
 }
 
 u64 Renderer::redraw(u64 at_ns) {
-  if (!window_) return 0;
+  if (!window_ && !xr_sink_) return 0;
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
   if (!cmd) return 0;
   const auto xfb = last_xfb_ ? textures_.find(last_xfb_) : textures_.end();
@@ -724,7 +802,14 @@ u64 Renderer::redraw(u64 at_ns) {
     SDL_DelayPrecise(waited);
     os::g_main_activity.set("drawing a frame");
   }
-  SDL_SubmitGPUCommandBuffer(cmd);
+  if (xr_recorded_ >= 0) {
+    if (SDL_GPUFence* raw = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd))
+      xr_fenced(std::shared_ptr<SDL_GPUFence>(raw, [device = device_](SDL_GPUFence* p) { SDL_ReleaseGPUFence(device, p); }));
+    else xr_recorded_ = -1;
+    xr_deliver(false);
+  } else {
+    SDL_SubmitGPUCommandBuffer(cmd);
+  }
   return waited;
 }
 
@@ -942,7 +1027,7 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
 
   const auto xfb = f.xfb ? textures_.find(f.xfb) : textures_.end();
   if (xfb != textures_.end() && xfb->second.texture) {
-    if (window_ && present_xfb) present(cmd, &xfb->second, f.xfb_aspect);
+    if ((window_ || xr_sink_) && present_xfb) present(cmd, &xfb->second, f.xfb_aspect);
     if (capture_image) capture(cmd, xfb->second);
     last_xfb_ = f.xfb;
     last_aspect_ = f.xfb_aspect;
@@ -950,10 +1035,11 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
 
   // Submit, with a fence if downloads were recorded. Wait for it if the
   // guest thread is waiting for a readback, or for a screenshot.
-  if (unfenced_reads_.empty() && !capture_.transfer) {
+  if (unfenced_reads_.empty() && !capture_.transfer && xr_recorded_ < 0) {
     SDL_SubmitGPUCommandBuffer(cmd);
   } else if (SDL_GPUFence* raw = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd)) {
     std::shared_ptr<SDL_GPUFence> fence(raw, [device = device_](SDL_GPUFence* p) { SDL_ReleaseGPUFence(device, p); });
+    xr_fenced(fence);
     bool urgent = capture_.transfer != nullptr;
     for (PendingRead& r : unfenced_reads_) {
       urgent = urgent || r.request->urgent;
@@ -968,7 +1054,9 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     }
     if (capture_image) finish_capture(capture_image);
   }
+  xr_recorded_ = -1;  // (no fence: the download is lost)
   poll_reads(false);
+  if (xr_sink_) xr_deliver(false);
 
   for (u32 h : f.releases) {
     if (auto it = textures_.find(h); it != textures_.end()) {

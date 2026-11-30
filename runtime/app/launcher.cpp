@@ -57,6 +57,13 @@
 #include "video/renderer.h"
 #endif
 
+#ifdef __ANDROID__
+// android/app/src/main/cpp/xr_layer.cpp
+extern "C" bool opengp_xr_active(unsigned* width, unsigned* height);
+extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height);
+extern "C" void opengp_xr_set_menu(bool open);
+#endif
+
 namespace app {
 
 namespace {
@@ -783,7 +790,15 @@ int run(const Game& game, int argc, char** argv) {
       SDL_ShowWindow(window);
     }
     static video::Renderer renderer;
-    if (!renderer.init(window, internal_scale(settings.internal_resolution, 0), &error)) {
+    bool xr = false;
+    u32 xr_width = 0, xr_height = 0;
+#ifdef __ANDROID__
+    // Meta Quest: the frames go to the headset's giant screen
+    // (android/app/src/main/cpp/xr_layer.cpp), not to the window.
+    xr = opengp_xr_active(&xr_width, &xr_height);
+    if (xr) renderer.set_xr_output(opengp_xr_frame, xr_width, xr_height);
+#endif
+    if (!renderer.init(xr ? nullptr : window, internal_scale(settings.internal_resolution, 0), &error)) {
       return start_failed("The game cannot draw: " + error +
                           "\n\nOpenGP needs a graphics card and driver with Vulkan (Windows and Linux) or Metal "
                           "(macOS). Updating the graphics driver often helps.");
@@ -808,6 +823,7 @@ int run(const Game& game, int argc, char** argv) {
       if (!use_input) std::fprintf(stderr, "[input] controllers unavailable: %s\n", error.c_str());
       std::printf("  input:  %s\n", controls_path.c_str());
       use_menu = menu.init(window, renderer.device(), renderer.window_format(), &error);
+      if (use_menu && xr) menu.set_display_size(static_cast<float>(xr_width), static_cast<float>(xr_height));
       if (use_menu) renderer.set_overlay(&menu);
       else std::fprintf(stderr, "[menu] %s\n", error.c_str());
     }
@@ -864,7 +880,14 @@ int run(const Game& game, int argc, char** argv) {
     int applied_width = -1, applied_height = -1;
     auto apply_settings = [&] {
       int pw = 0, ph = 0;
-      if (window) SDL_GetWindowSizeInPixels(window, &pw, &ph);
+      if (xr) {
+        // The headset's screen; "auto" resolution stays at 2x there (the GPU
+        // also draws the headset's views).
+        pw = static_cast<int>(xr_width);
+        ph = static_cast<int>(xr_height);
+      } else if (window) {
+        SDL_GetWindowSizeInPixels(window, &pw, &ph);
+      }
       if (settings == applied && pw == applied_width && ph == applied_height) return;
       if (window && settings.fullscreen != applied.fullscreen) SDL_SetWindowFullscreen(window, settings.fullscreen);
       if (settings.vsync != applied.vsync || applied_width < 0) renderer.set_vsync(settings.vsync);
@@ -873,7 +896,7 @@ int run(const Game& game, int argc, char** argv) {
       if (settings.card != applied.card) machine.cards().hold(settings.card);
       brake_goes_back = settings.brake_goes_back;
       machine.gpu().frontend().set_widescreen(widescreen_side(settings.aspect, pw, ph));
-      renderer.set_scale(internal_scale(settings.internal_resolution, ph));
+      renderer.set_scale(internal_scale(settings.internal_resolution, xr ? std::min(ph, 960) : ph));
       applied = settings;
       applied_width = pw, applied_height = ph;
     };
@@ -963,6 +986,9 @@ int run(const Game& game, int argc, char** argv) {
         // (Esc, the Guide button, or its Resume button).
         if (menu_was_open && !menu.is_open()) save();
         menu_was_open = menu.is_open();
+#ifdef __ANDROID__
+        if (xr) opengp_xr_set_menu(menu.is_open());
+#endif
       }
       os::g_main_activity.set("handling the window's events");
       SDL_Event e;
@@ -1009,7 +1035,7 @@ int run(const Game& game, int argc, char** argv) {
       model.restart_needed = settings.camera != start_settings.camera || settings.webcam != start_settings.webcam ||
                              settings.cabinet != start_settings.cabinet || settings.lan != start_settings.lan;
       const SDL_WindowFlags window_flags = window ? SDL_GetWindowFlags(window) : 0;
-      const bool background = window && ((window_flags & SDL_WINDOW_MINIMIZED) || !(window_flags & SDL_WINDOW_INPUT_FOCUS));
+      const bool background = window && !xr && ((window_flags & SDL_WINDOW_MINIMIZED) || !(window_flags & SDL_WINDOW_INPUT_FOCUS));
       const bool paused = !linked && (pause_pressed || (menu.is_open() && settings.pause_in_menu) ||
                                       (background && settings.pause_in_background));
       if (paused != machine.hardware().paused()) {
@@ -1079,6 +1105,7 @@ int run(const Game& game, int argc, char** argv) {
       auto frame = queue.pop(8);
       g_wait_ns.fetch_add(elapsed_ns(wait_start));
       if (!frame) {
+        renderer.poll_xr_output();
         // The game has shown nothing new for a while (paused, loading, or
         // stuck): keep the menu alive.
         const auto redraw_after = std::chrono::milliseconds(paused ? 16 : 100);

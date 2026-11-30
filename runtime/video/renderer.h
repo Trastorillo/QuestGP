@@ -109,6 +109,22 @@ class Renderer {
   // Waits for the display's refresh to present (else presents at once,
   // tearing if need be).
   void set_vsync(bool vsync);
+  // The headset (Android, android/app/src/main/cpp/xr_layer.cpp): with a
+  // sink set before init(), frames are presented (with the overlay) into an
+  // off-screen image of `width` x `height` instead of a window, read back and
+  // handed to the sink a frame or two later, as RGBA8 rows from the top (on
+  // the thread that renders). The window, if any, is not drawn to.
+  using XrSink = void (*)(const u8* rgba, u32 width, u32 height);
+  void set_xr_output(XrSink sink, u32 width, u32 height) {
+    xr_sink_ = sink;
+    xr_width_ = width;
+    xr_height_ = height;
+  }
+  // Hands a finished headset picture to the sink (the main loop, between
+  // frames: the last one before the game paused is not held back).
+  void poll_xr_output() {
+    if (xr_sink_) xr_deliver(false);
+  }
   // Drawn over every presented frame (nullptr: nothing).
   void set_overlay(Overlay* overlay) { overlay_ = overlay; }
 
@@ -166,6 +182,23 @@ class Renderer {
   std::vector<u8> carried_texels_;
 
   SDL_Window* window_ = nullptr;
+  // The headset's output (set_xr_output): the image presented into and the
+  // downloads of it in flight (oldest delivered first).
+  XrSink xr_sink_ = nullptr;
+  u32 xr_width_ = 0, xr_height_ = 0;
+  SDL_GPUTexture* xr_texture_ = nullptr;
+  struct XrSlot {
+    SDL_GPUTransferBuffer* transfer = nullptr;
+    std::shared_ptr<SDL_GPUFence> fence;
+    u64 serial = 0;
+  };
+  static constexpr int kXrSlots = 3;
+  XrSlot xr_slots_[kXrSlots];
+  int xr_next_ = 0, xr_recorded_ = -1;
+  u64 xr_serial_ = 0;
+  void xr_download(SDL_GPUCommandBuffer* cmd);
+  void xr_fenced(std::shared_ptr<SDL_GPUFence> fence);
+  void xr_deliver(bool wait_all);
   SDL_GPUDevice* device_ = nullptr;
   bool msl_ = false;  // the device takes MSL, not SPIR-V (Metal)
   Overlay* overlay_ = nullptr;

@@ -60,6 +60,12 @@ class Menu final : public video::Overlay {
 
   // `format` is the window's SDL_GPUTextureFormat.
   bool init(SDL_Window* window, SDL_GPUDevice* device, u32 format, std::string* error);
+  // The headset (renderer's set_xr_output): the menu is drawn into an image
+  // of this size instead of the window (0: the window's size).
+  void set_display_size(float width, float height) {
+    display_width_ = width;
+    display_height_ = height;
+  }
 
   bool is_open() const { return open_; }
   void set_open(bool open);
@@ -129,6 +135,7 @@ class Menu final : public video::Overlay {
   SDL_Window* window_ = nullptr;
   input::HostInput* input_ = nullptr;  // the last model's, to cancel a capture on closing
   bool initialised_ = false;
+  float display_width_ = 0.0f, display_height_ = 0.0f;
   bool open_ = false;
   bool paused_ = false;
   bool overlay_ = false;  // the live profiler overlay, while the menu is closed
