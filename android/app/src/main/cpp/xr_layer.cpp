@@ -1,0 +1,734 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// OpenGP Quest's headset layer: the game on a giant screen in front of the
+// player (an OpenXR quad layer) and the Touch controllers as a gamepad.
+//
+// - The renderer presents each frame into an off-screen image and reads it
+//   back (video::Renderer::set_xr_output); opengp_xr_frame() takes the pixels
+//   on the render thread. This layer's own thread runs the OpenXR session
+//   with its own GLES context, uploads the newest picture into its swapchain
+//   and shows it at the headset's refresh rate (72/80/90/120 Hz).
+// - The controllers drive an SDL virtual gamepad, so OpenGP's own gamepad
+//   bindings apply (user/controls.toml) and the menu works with them:
+//     right trigger: accelerate      left trigger: brake
+//     left stick: steer               both grips held: a wheel (the line
+//                                     between the hands turns it)
+//     A: item  B: cancel  X: coin  Y: start  left menu button: OpenGP's menu
+//     right stick: the menu's arrows (D-pad); the left stick clicks: L3/R3
+// - The game's force feedback (the wheel's motor) becomes the hands' vibration.
+//
+// user/xr.ini (optional, read at start): screen_width (metres, default 4.0),
+// screen_distance (3.2), screen_height (0: eye height; metres up or down),
+// refresh (90), wheel_degrees (the turn for full lock, 75), xr (0: off).
+
+#include <EGL/egl.h>
+#include <GLES3/gl3.h>
+#include <SDL3/SDL.h>
+#include <android/log.h>
+#include <jni.h>
+
+#define XR_USE_PLATFORM_ANDROID
+#define XR_USE_GRAPHICS_API_OPENGL_ES
+#include <openxr/openxr.h>
+#include <openxr/openxr_platform.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+#define XRLOG(...) __android_log_print(ANDROID_LOG_INFO, "OpenGP-XR", __VA_ARGS__)
+
+namespace {
+
+// The picture the renderer hands over: 4:3 like the arcade's monitor, big
+// enough for the menu's text.
+constexpr unsigned kWidth = 1440, kHeight = 1080;
+
+struct Config {
+  float screen_width = 4.0f;
+  float screen_distance = 3.2f;
+  float screen_height = 0.0f;
+  float refresh = 90.0f;
+  float wheel_degrees = 75.0f;
+  bool enabled = true;
+};
+
+Config read_config(const std::string& path) {
+  Config c;
+  std::ifstream in(path);
+  std::string line;
+  while (std::getline(in, line)) {
+    const auto hash = line.find_first_of("#;");
+    if (hash != std::string::npos) line.resize(hash);
+    const auto eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    auto trim = [](std::string s) {
+      const auto a = s.find_first_not_of(" \t\r");
+      const auto b = s.find_last_not_of(" \t\r");
+      return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    const std::string key = trim(line.substr(0, eq)), value = trim(line.substr(eq + 1));
+    const float v = std::strtof(value.c_str(), nullptr);
+    if (key == "screen_width" && v > 0.2f) c.screen_width = std::min(v, 30.0f);
+    else if (key == "screen_distance" && v > 0.2f) c.screen_distance = std::min(v, 50.0f);
+    else if (key == "screen_height") c.screen_height = std::clamp(v, -5.0f, 5.0f);
+    else if (key == "refresh" && v > 0) c.refresh = v;
+    else if (key == "wheel_degrees" && v > 10) c.wheel_degrees = std::min(v, 360.0f);
+    else if (key == "xr") c.enabled = v != 0.0f;
+  }
+  return c;
+}
+
+// --- The pictures from the renderer (triple buffer) -------------------------
+
+std::mutex g_frame_mutex;
+std::vector<unsigned char> g_write, g_ready, g_upload;  // rows from the bottom (GL)
+bool g_ready_new = false;
+std::atomic<unsigned> g_frames_in{0};
+
+// --- The session -------------------------------------------------------------
+
+struct Hand {
+  XrPath path = XR_NULL_PATH;
+  XrSpace grip_space = XR_NULL_HANDLE;
+  XrPosef grip{};
+  bool grip_valid = false;
+};
+
+struct Xr {
+  Config config;
+  XrInstance instance = XR_NULL_HANDLE;
+  XrSystemId system = XR_NULL_SYSTEM_ID;
+  XrSession session = XR_NULL_HANDLE;
+  XrSpace local = XR_NULL_HANDLE;
+  XrSwapchain swapchain = XR_NULL_HANDLE;
+  std::vector<XrSwapchainImageOpenGLESKHR> images;
+  bool image_released = false;  // the swapchain has a picture to show
+  XrSessionState state = XR_SESSION_STATE_UNKNOWN;
+  bool running = false, exiting = false;
+
+  EGLDisplay display = EGL_NO_DISPLAY;
+  EGLConfig egl_config = nullptr;
+  EGLContext context = EGL_NO_CONTEXT;
+  EGLSurface surface = EGL_NO_SURFACE;
+
+  XrActionSet set = XR_NULL_HANDLE;
+  XrAction trigger = XR_NULL_HANDLE, squeeze = XR_NULL_HANDLE, stick = XR_NULL_HANDLE, stick_click = XR_NULL_HANDLE;
+  XrAction a = XR_NULL_HANDLE, b = XR_NULL_HANDLE, x = XR_NULL_HANDLE, y = XR_NULL_HANDLE, menu = XR_NULL_HANDLE;
+  XrAction grip_pose = XR_NULL_HANDLE, haptic = XR_NULL_HANDLE;
+  Hand hands[2];  // left, right
+
+  PFN_xrRequestDisplayRefreshRateFB request_refresh = nullptr;
+  PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh = nullptr;
+  PFN_xrPerfSettingsSetPerformanceLevelEXT perf_level = nullptr;
+  bool has_refresh = false, has_perf = false;
+};
+
+Xr g_xr;
+std::atomic<bool> g_active{false};
+
+// The virtual gamepad (SDL), and the game's rumble for the hands.
+SDL_Joystick* g_pad = nullptr;
+std::atomic<float> g_rumble_low{0}, g_rumble_high{0};
+std::atomic<unsigned long long> g_rumble_until_ms{0};
+
+bool check(XrResult r, const char* what) {
+  if (XR_SUCCEEDED(r)) return true;
+  char name[XR_MAX_RESULT_STRING_SIZE] = "";
+  if (g_xr.instance) xrResultToString(g_xr.instance, r, name);
+  XRLOG("%s failed: %d %s", what, static_cast<int>(r), name);
+  return false;
+}
+
+XrPath path(const char* s) {
+  XrPath p = XR_NULL_PATH;
+  xrStringToPath(g_xr.instance, s, &p);
+  return p;
+}
+
+unsigned long long now_ms() {
+  return static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::milliseconds>(
+      std::chrono::steady_clock::now().time_since_epoch()).count());
+}
+
+bool create_instance() {
+  PFN_xrInitializeLoaderKHR init_loader = nullptr;
+  xrGetInstanceProcAddr(XR_NULL_HANDLE, "xrInitializeLoaderKHR", reinterpret_cast<PFN_xrVoidFunction*>(&init_loader));
+  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
+  JavaVM* vm = nullptr;
+  if (!env || env->GetJavaVM(&vm) != JNI_OK) return false;
+  jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
+  if (!activity) return false;
+  static jobject activity_ref = env->NewGlobalRef(activity);
+  env->DeleteLocalRef(activity);
+  if (init_loader) {
+    XrLoaderInitInfoAndroidKHR li{XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
+    li.applicationVM = vm;
+    li.applicationContext = activity_ref;
+    if (!check(init_loader(reinterpret_cast<const XrLoaderInitInfoBaseHeaderKHR*>(&li)), "xrInitializeLoaderKHR"))
+      return false;
+  }
+
+  uint32_t count = 0;
+  xrEnumerateInstanceExtensionProperties(nullptr, 0, &count, nullptr);
+  std::vector<XrExtensionProperties> props(count, {XR_TYPE_EXTENSION_PROPERTIES});
+  xrEnumerateInstanceExtensionProperties(nullptr, count, &count, props.data());
+  auto has = [&](const char* name) {
+    for (const auto& p : props)
+      if (std::strcmp(p.extensionName, name) == 0) return true;
+    return false;
+  };
+  if (!has(XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME)) {
+    XRLOG("the runtime has no %s", XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME);
+    return false;
+  }
+  std::vector<const char*> exts = {XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME, XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME};
+  g_xr.has_refresh = has(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+  if (g_xr.has_refresh) exts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
+  g_xr.has_perf = has(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+  if (g_xr.has_perf) exts.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+
+  XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
+  android.applicationVM = vm;
+  android.applicationActivity = activity_ref;
+  XrInstanceCreateInfo ci{XR_TYPE_INSTANCE_CREATE_INFO};
+  ci.next = &android;
+  std::strcpy(ci.applicationInfo.applicationName, "OpenGP Quest");
+  ci.applicationInfo.applicationVersion = 1;
+  std::strcpy(ci.applicationInfo.engineName, "OpenGP");
+  ci.applicationInfo.engineVersion = 1;
+  ci.applicationInfo.apiVersion = XR_MAKE_VERSION(1, 0, 34);
+  ci.enabledExtensionCount = static_cast<uint32_t>(exts.size());
+  ci.enabledExtensionNames = exts.data();
+  if (!check(xrCreateInstance(&ci, &g_xr.instance), "xrCreateInstance")) return false;
+
+  XrSystemGetInfo si{XR_TYPE_SYSTEM_GET_INFO};
+  si.formFactor = XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
+  if (!check(xrGetSystem(g_xr.instance, &si, &g_xr.system), "xrGetSystem")) {
+    xrDestroyInstance(g_xr.instance);
+    g_xr.instance = XR_NULL_HANDLE;
+    return false;
+  }
+  XrSystemProperties sp{XR_TYPE_SYSTEM_PROPERTIES};
+  xrGetSystemProperties(g_xr.instance, g_xr.system, &sp);
+  XRLOG("headset: %s", sp.systemName);
+  if (g_xr.has_refresh) {
+    xrGetInstanceProcAddr(g_xr.instance, "xrRequestDisplayRefreshRateFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.request_refresh));
+    xrGetInstanceProcAddr(g_xr.instance, "xrEnumerateDisplayRefreshRatesFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.enumerate_refresh));
+  }
+  if (g_xr.has_perf)
+    xrGetInstanceProcAddr(g_xr.instance, "xrPerfSettingsSetPerformanceLevelEXT",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.perf_level));
+  return true;
+}
+
+bool create_egl() {
+  g_xr.display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+  if (!eglInitialize(g_xr.display, nullptr, nullptr)) return false;
+  const EGLint attribs[] = {EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8,
+                            EGL_RENDERABLE_TYPE, 0x0040 /* EGL_OPENGL_ES3_BIT */, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
+  EGLint n = 0;
+  if (!eglChooseConfig(g_xr.display, attribs, &g_xr.egl_config, 1, &n) || n < 1) return false;
+  const EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+  g_xr.context = eglCreateContext(g_xr.display, g_xr.egl_config, EGL_NO_CONTEXT, ctx);
+  if (g_xr.context == EGL_NO_CONTEXT) return false;
+  const EGLint pb[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
+  g_xr.surface = eglCreatePbufferSurface(g_xr.display, g_xr.egl_config, pb);
+  return eglMakeCurrent(g_xr.display, g_xr.surface, g_xr.surface, g_xr.context) == EGL_TRUE;
+}
+
+bool create_actions() {
+  XrActionSetCreateInfo sci{XR_TYPE_ACTION_SET_CREATE_INFO};
+  std::strcpy(sci.actionSetName, "game");
+  std::strcpy(sci.localizedActionSetName, "Game");
+  if (!check(xrCreateActionSet(g_xr.instance, &sci, &g_xr.set), "xrCreateActionSet")) return false;
+  g_xr.hands[0].path = path("/user/hand/left");
+  g_xr.hands[1].path = path("/user/hand/right");
+  const XrPath both[2] = {g_xr.hands[0].path, g_xr.hands[1].path};
+  auto make = [&](XrAction* out, const char* name, XrActionType type, bool per_hand) {
+    XrActionCreateInfo ai{XR_TYPE_ACTION_CREATE_INFO};
+    std::strcpy(ai.actionName, name);
+    std::strcpy(ai.localizedActionName, name);
+    ai.actionType = type;
+    ai.countSubactionPaths = per_hand ? 2 : 0;
+    ai.subactionPaths = per_hand ? both : nullptr;
+    return check(xrCreateAction(g_xr.set, &ai, out), name);
+  };
+  bool ok = make(&g_xr.trigger, "trigger", XR_ACTION_TYPE_FLOAT_INPUT, true) &&
+            make(&g_xr.squeeze, "squeeze", XR_ACTION_TYPE_FLOAT_INPUT, true) &&
+            make(&g_xr.stick, "stick", XR_ACTION_TYPE_VECTOR2F_INPUT, true) &&
+            make(&g_xr.stick_click, "stick_click", XR_ACTION_TYPE_BOOLEAN_INPUT, true) &&
+            make(&g_xr.a, "a", XR_ACTION_TYPE_BOOLEAN_INPUT, false) &&
+            make(&g_xr.b, "b", XR_ACTION_TYPE_BOOLEAN_INPUT, false) &&
+            make(&g_xr.x, "x", XR_ACTION_TYPE_BOOLEAN_INPUT, false) &&
+            make(&g_xr.y, "y", XR_ACTION_TYPE_BOOLEAN_INPUT, false) &&
+            make(&g_xr.menu, "menu", XR_ACTION_TYPE_BOOLEAN_INPUT, false) &&
+            make(&g_xr.grip_pose, "grip_pose", XR_ACTION_TYPE_POSE_INPUT, true) &&
+            make(&g_xr.haptic, "haptic", XR_ACTION_TYPE_VIBRATION_OUTPUT, true);
+  if (!ok) return false;
+  const std::vector<XrActionSuggestedBinding> b = {
+      {g_xr.trigger, path("/user/hand/left/input/trigger/value")},
+      {g_xr.trigger, path("/user/hand/right/input/trigger/value")},
+      {g_xr.squeeze, path("/user/hand/left/input/squeeze/value")},
+      {g_xr.squeeze, path("/user/hand/right/input/squeeze/value")},
+      {g_xr.stick, path("/user/hand/left/input/thumbstick")},
+      {g_xr.stick, path("/user/hand/right/input/thumbstick")},
+      {g_xr.stick_click, path("/user/hand/left/input/thumbstick/click")},
+      {g_xr.stick_click, path("/user/hand/right/input/thumbstick/click")},
+      {g_xr.a, path("/user/hand/right/input/a/click")},
+      {g_xr.b, path("/user/hand/right/input/b/click")},
+      {g_xr.x, path("/user/hand/left/input/x/click")},
+      {g_xr.y, path("/user/hand/left/input/y/click")},
+      {g_xr.menu, path("/user/hand/left/input/menu/click")},
+      {g_xr.grip_pose, path("/user/hand/left/input/grip/pose")},
+      {g_xr.grip_pose, path("/user/hand/right/input/grip/pose")},
+      {g_xr.haptic, path("/user/hand/left/output/haptic")},
+      {g_xr.haptic, path("/user/hand/right/output/haptic")},
+  };
+  XrInteractionProfileSuggestedBinding sb{XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+  sb.interactionProfile = path("/interaction_profiles/oculus/touch_controller");
+  sb.countSuggestedBindings = static_cast<uint32_t>(b.size());
+  sb.suggestedBindings = b.data();
+  return check(xrSuggestInteractionProfileBindings(g_xr.instance, &sb), "xrSuggestInteractionProfileBindings");
+}
+
+bool create_session() {
+  PFN_xrGetOpenGLESGraphicsRequirementsKHR requirements = nullptr;
+  xrGetInstanceProcAddr(g_xr.instance, "xrGetOpenGLESGraphicsRequirementsKHR",
+                        reinterpret_cast<PFN_xrVoidFunction*>(&requirements));
+  XrGraphicsRequirementsOpenGLESKHR req{XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
+  if (requirements) requirements(g_xr.instance, g_xr.system, &req);
+
+  XrGraphicsBindingOpenGLESAndroidKHR binding{XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR};
+  binding.display = g_xr.display;
+  binding.config = g_xr.egl_config;
+  binding.context = g_xr.context;
+  XrSessionCreateInfo ci{XR_TYPE_SESSION_CREATE_INFO};
+  ci.next = &binding;
+  ci.systemId = g_xr.system;
+  if (!check(xrCreateSession(g_xr.instance, &ci, &g_xr.session), "xrCreateSession")) return false;
+
+  XrReferenceSpaceCreateInfo rs{XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
+  rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
+  rs.poseInReferenceSpace.orientation.w = 1.0f;
+  if (!check(xrCreateReferenceSpace(g_xr.session, &rs, &g_xr.local), "xrCreateReferenceSpace")) return false;
+
+  for (Hand& h : g_xr.hands) {
+    XrActionSpaceCreateInfo as{XR_TYPE_ACTION_SPACE_CREATE_INFO};
+    as.action = g_xr.grip_pose;
+    as.subactionPath = h.path;
+    as.poseInActionSpace.orientation.w = 1.0f;
+    check(xrCreateActionSpace(g_xr.session, &as, &h.grip_space), "xrCreateActionSpace");
+  }
+  XrSessionActionSetsAttachInfo attach{XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
+  attach.countActionSets = 1;
+  attach.actionSets = &g_xr.set;
+  check(xrAttachSessionActionSets(g_xr.session, &attach), "xrAttachSessionActionSets");
+
+  // The screen's picture: sRGB (the game's colours are already encoded).
+  uint32_t count = 0;
+  xrEnumerateSwapchainFormats(g_xr.session, 0, &count, nullptr);
+  std::vector<int64_t> formats(count);
+  xrEnumerateSwapchainFormats(g_xr.session, count, &count, formats.data());
+  int64_t format = GL_RGBA8;
+  for (int64_t f : formats)
+    if (f == GL_SRGB8_ALPHA8) format = f;
+  XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  sc.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+  sc.format = format;
+  sc.sampleCount = 1;
+  sc.width = kWidth;
+  sc.height = kHeight;
+  sc.faceCount = 1;
+  sc.arraySize = 1;
+  sc.mipCount = 1;
+  if (!check(xrCreateSwapchain(g_xr.session, &sc, &g_xr.swapchain), "xrCreateSwapchain")) return false;
+  xrEnumerateSwapchainImages(g_xr.swapchain, 0, &count, nullptr);
+  g_xr.images.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+  xrEnumerateSwapchainImages(g_xr.swapchain, count, &count,
+                             reinterpret_cast<XrSwapchainImageBaseHeader*>(g_xr.images.data()));
+  XRLOG("screen %ux%u (%s), %u images", kWidth, kHeight, format == GL_SRGB8_ALPHA8 ? "sRGB" : "RGBA8", count);
+  return true;
+}
+
+void session_started() {
+  if (g_xr.request_refresh && g_xr.enumerate_refresh) {
+    uint32_t n = 0;
+    g_xr.enumerate_refresh(g_xr.session, 0, &n, nullptr);
+    std::vector<float> rates(n);
+    g_xr.enumerate_refresh(g_xr.session, n, &n, rates.data());
+    float best = 0;
+    for (float r : rates)
+      if (std::fabs(r - g_xr.config.refresh) < std::fabs(best - g_xr.config.refresh)) best = r;
+    if (best > 0 && check(g_xr.request_refresh(g_xr.session, best), "xrRequestDisplayRefreshRateFB"))
+      XRLOG("refresh rate %.0f Hz", best);
+  }
+  if (g_xr.perf_level) {
+    // The game's CPU work (the recompiled code, the emulated GPU) is the heavy part.
+    g_xr.perf_level(g_xr.session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+    g_xr.perf_level(g_xr.session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+  }
+}
+
+void poll_events() {
+  XrEventDataBuffer e{XR_TYPE_EVENT_DATA_BUFFER};
+  while (xrPollEvent(g_xr.instance, &e) == XR_SUCCESS) {
+    switch (e.type) {
+      case XR_TYPE_EVENT_DATA_SESSION_STATE_CHANGED: {
+        const auto& s = *reinterpret_cast<XrEventDataSessionStateChanged*>(&e);
+        g_xr.state = s.state;
+        XRLOG("session state %d", static_cast<int>(s.state));
+        if (s.state == XR_SESSION_STATE_READY) {
+          XrSessionBeginInfo bi{XR_TYPE_SESSION_BEGIN_INFO};
+          bi.primaryViewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+          if (check(xrBeginSession(g_xr.session, &bi), "xrBeginSession")) {
+            g_xr.running = true;
+            session_started();
+          }
+        } else if (s.state == XR_SESSION_STATE_STOPPING) {
+          xrEndSession(g_xr.session);
+          g_xr.running = false;
+        } else if (s.state == XR_SESSION_STATE_EXITING || s.state == XR_SESSION_STATE_LOSS_PENDING) {
+          g_xr.running = false;
+          g_xr.exiting = true;
+        }
+        break;
+      }
+      case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
+        g_xr.exiting = true;
+        break;
+      default: break;
+    }
+    e = {XR_TYPE_EVENT_DATA_BUFFER};
+  }
+}
+
+// --- The virtual gamepad ----------------------------------------------------
+
+bool SDLCALL pad_rumble(void*, Uint16 low, Uint16 high) {
+  g_rumble_low = low / 65535.0f;
+  g_rumble_high = high / 65535.0f;
+  g_rumble_until_ms = (low || high) ? now_ms() + 1000 : 0;  // SDL repeats it while it lasts
+  return true;
+}
+
+void attach_pad() {
+  if (g_pad || !SDL_WasInit(SDL_INIT_JOYSTICK)) return;
+  SDL_VirtualJoystickDesc d;
+  SDL_INIT_INTERFACE(&d);
+  d.type = SDL_JOYSTICK_TYPE_GAMEPAD;
+  d.naxes = SDL_GAMEPAD_AXIS_COUNT;
+  d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT;
+  d.axis_mask = (1u << SDL_GAMEPAD_AXIS_COUNT) - 1;
+  d.button_mask = (1u << SDL_GAMEPAD_BUTTON_COUNT) - 1;
+  d.name = "Meta Quest Touch";
+  d.Rumble = pad_rumble;
+  const SDL_JoystickID id = SDL_AttachVirtualJoystick(&d);
+  if (!id) {
+    XRLOG("no virtual gamepad: %s", SDL_GetError());
+    return;
+  }
+  g_pad = SDL_OpenJoystick(id);
+  XRLOG("virtual gamepad %u", static_cast<unsigned>(id));
+}
+
+Sint16 axis(float v) { return static_cast<Sint16>(std::lround(std::clamp(v, -1.0f, 1.0f) * 32767.0f)); }
+// SDL maps a virtual gamepad's triggers over the whole axis: released is -32768.
+Sint16 trigger_axis(float v) { return static_cast<Sint16>(std::lround(std::clamp(v, 0.0f, 1.0f) * 65535.0f - 32768.0f)); }
+
+std::atomic<bool> g_menu_open{false};  // OpenGP's menu (the right stick is its D-pad meanwhile)
+
+// Everything released: the session lost focus (the system's menu, the
+// Guardian), so nothing held stays held for the game.
+void release_pad() {
+  if (!g_pad) return;
+  for (int a = 0; a < SDL_GAMEPAD_AXIS_COUNT; ++a) SDL_SetJoystickVirtualAxis(g_pad, a, 0);
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, -32768);
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, -32768);
+  for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; ++b) SDL_SetJoystickVirtualButton(g_pad, b, false);
+  for (int hand = 0; hand < 2; ++hand) {
+    XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+    hi.action = g_xr.haptic;
+    hi.subactionPath = g_xr.hands[hand].path;
+    xrStopHapticFeedback(g_xr.session, &hi);
+  }
+}
+
+void update_pad(XrTime time) {
+  attach_pad();
+  static bool focused = false;
+  if (!g_pad) return;
+  if (g_xr.state != XR_SESSION_STATE_FOCUSED) {
+    if (focused) release_pad();
+    focused = false;
+    return;
+  }
+  focused = true;
+  const XrActiveActionSet active{g_xr.set, XR_NULL_PATH};
+  XrActionsSyncInfo sync{XR_TYPE_ACTIONS_SYNC_INFO};
+  sync.countActiveActionSets = 1;
+  sync.activeActionSets = &active;
+  if (!XR_SUCCEEDED(xrSyncActions(g_xr.session, &sync))) return;
+
+  auto get_float = [](XrAction a, int hand) {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+    gi.action = a;
+    gi.subactionPath = g_xr.hands[hand].path;
+    XrActionStateFloat st{XR_TYPE_ACTION_STATE_FLOAT};
+    xrGetActionStateFloat(g_xr.session, &gi, &st);
+    return st.isActive ? st.currentState : 0.0f;
+  };
+  auto get_stick = [](int hand) {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+    gi.action = g_xr.stick;
+    gi.subactionPath = g_xr.hands[hand].path;
+    XrActionStateVector2f st{XR_TYPE_ACTION_STATE_VECTOR2F};
+    xrGetActionStateVector2f(g_xr.session, &gi, &st);
+    return st.isActive ? st.currentState : XrVector2f{0, 0};
+  };
+  auto get_bool = [](XrAction a, int hand) {
+    XrActionStateGetInfo gi{XR_TYPE_ACTION_STATE_GET_INFO};
+    gi.action = a;
+    gi.subactionPath = hand >= 0 ? g_xr.hands[hand].path : XR_NULL_PATH;
+    XrActionStateBoolean st{XR_TYPE_ACTION_STATE_BOOLEAN};
+    xrGetActionStateBoolean(g_xr.session, &gi, &st);
+    return st.isActive && st.currentState;
+  };
+
+  for (Hand& h : g_xr.hands) {
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    h.grip_valid = false;
+    if (h.grip_space && XR_SUCCEEDED(xrLocateSpace(h.grip_space, g_xr.local, time, &loc)) &&
+        (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT)) {
+      h.grip = loc.pose;
+      h.grip_valid = true;
+    }
+  }
+
+  const XrVector2f left = get_stick(0), right = get_stick(1);
+  float steer = left.x;
+  // Both grips held: the hands hold a wheel. The line from the left hand to
+  // the right one tilting down to the right turns right.
+  static bool wheel_logged = false;
+  if (get_float(g_xr.squeeze, 0) > 0.5f && get_float(g_xr.squeeze, 1) > 0.5f && g_xr.hands[0].grip_valid &&
+      g_xr.hands[1].grip_valid) {
+    const XrVector3f l = g_xr.hands[0].grip.position, r = g_xr.hands[1].grip.position;
+    const float dx = r.x - l.x, dz = r.z - l.z, dy = r.y - l.y;
+    const float across = std::sqrt(dx * dx + dz * dz);
+    if (across > 0.05f) {
+      const float degrees = std::atan2(-dy, across) * 180.0f / 3.14159265f;
+      steer = std::clamp(degrees / g_xr.config.wheel_degrees, -1.0f, 1.0f);
+      if (!wheel_logged) XRLOG("wheel mode");
+      wheel_logged = true;
+    }
+  } else {
+    wheel_logged = false;
+  }
+
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX, axis(steer));
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY, axis(-left.y));
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX, axis(right.x));
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY, axis(-right.y));
+  // Triggers: 0..32767.
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, trigger_axis(get_float(g_xr.trigger, 0)));
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger_axis(get_float(g_xr.trigger, 1)));
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_SOUTH, get_bool(g_xr.a, -1));
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_EAST, get_bool(g_xr.b, -1));
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_BACK, get_bool(g_xr.x, -1));
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_START, get_bool(g_xr.y, -1));
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_GUIDE, get_bool(g_xr.menu, -1));
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_LEFT_STICK, get_bool(g_xr.stick_click, 0));
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK, get_bool(g_xr.stick_click, 1));
+  // The right stick as a D-pad while OpenGP's menu is open (the default
+  // bindings steer with the D-pad: not during a race).
+  const bool menu = g_menu_open.load();
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_UP, menu && right.y > 0.6f);
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN, menu && right.y < -0.6f);
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT, menu && right.x < -0.6f);
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, menu && right.x > 0.6f);
+
+  // The game's force feedback: the hands vibrate while it lasts.
+  const bool rumbling = now_ms() < g_rumble_until_ms.load();
+  const float amplitudes[2] = {rumbling ? g_rumble_low.load() : 0.0f, rumbling ? g_rumble_high.load() : 0.0f};
+  static float last[2] = {0, 0};
+  for (int hand = 0; hand < 2; ++hand) {
+    const float amp = std::clamp(amplitudes[hand], 0.0f, 1.0f);
+    if (amp < 0.02f && last[hand] < 0.02f) continue;
+    XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+    hi.action = g_xr.haptic;
+    hi.subactionPath = g_xr.hands[hand].path;
+    if (amp < 0.02f) {
+      xrStopHapticFeedback(g_xr.session, &hi);
+    } else {
+      XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
+      v.amplitude = amp;
+      v.duration = 50'000'000;  // 50 ms, renewed every frame
+      v.frequency = XR_FREQUENCY_UNSPECIFIED;
+      xrApplyHapticFeedback(g_xr.session, &hi, reinterpret_cast<XrHapticBaseHeader*>(&v));
+    }
+    last[hand] = amp;
+  }
+}
+
+// --- The frame loop ----------------------------------------------------------
+
+void upload_picture() {
+  {
+    std::lock_guard lock(g_frame_mutex);
+    if (!g_ready_new) return;
+    std::swap(g_ready, g_upload);
+    g_ready_new = false;
+  }
+  uint32_t index = 0;
+  XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+  if (!XR_SUCCEEDED(xrAcquireSwapchainImage(g_xr.swapchain, &ai, &index))) return;
+  XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+  wi.timeout = 100'000'000;
+  XrResult waited;
+  int tries = 0;
+  do waited = xrWaitSwapchainImage(g_xr.swapchain, &wi);
+  while (waited == XR_TIMEOUT_EXPIRED && ++tries < 20);
+  if (waited != XR_SUCCESS) {
+    check(waited, "xrWaitSwapchainImage");
+    return;  // still acquired: the next acquire fails until the runtime recovers
+  }
+  {
+    glBindTexture(GL_TEXTURE_2D, g_xr.images[index].image);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE, g_upload.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glFlush();
+  }
+  XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+  if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) g_xr.image_released = true;
+}
+
+void frame() {
+  XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
+  XrFrameState fs{XR_TYPE_FRAME_STATE};
+  if (!check(xrWaitFrame(g_xr.session, &wi, &fs), "xrWaitFrame")) return;
+  XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
+  if (!XR_SUCCEEDED(xrBeginFrame(g_xr.session, &bi))) return;
+
+  update_pad(fs.predictedDisplayTime);
+  upload_picture();
+
+  XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
+  const XrCompositionLayerBaseHeader* layers[1];
+  uint32_t layer_count = 0;
+  if (fs.shouldRender && g_xr.image_released) {
+    quad.space = g_xr.local;
+    quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+    quad.subImage.swapchain = g_xr.swapchain;
+    quad.subImage.imageRect = {{0, 0}, {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
+    quad.pose.orientation.w = 1.0f;
+    quad.pose.position = {0.0f, g_xr.config.screen_height, -g_xr.config.screen_distance};
+    quad.size = {g_xr.config.screen_width, g_xr.config.screen_width * kHeight / kWidth};
+    layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+  }
+  XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
+  ei.displayTime = fs.predictedDisplayTime;
+  ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
+  ei.layerCount = layer_count;
+  ei.layers = layers;
+  check(xrEndFrame(g_xr.session, &ei), "xrEndFrame");
+}
+
+JavaVM* g_vm = nullptr;
+
+void run() {
+  JNIEnv* env = nullptr;
+  if (g_vm) g_vm->AttachCurrentThread(&env, nullptr);
+  eglMakeCurrent(g_xr.display, g_xr.surface, g_xr.surface, g_xr.context);
+  auto last_log = std::chrono::steady_clock::now();
+  unsigned frames = 0, last_in = 0;
+  while (!g_xr.exiting) {
+    poll_events();
+    if (!g_xr.running) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      continue;
+    }
+    frame();
+    ++frames;
+    const auto now = std::chrono::steady_clock::now();
+    if (now - last_log >= std::chrono::seconds(10)) {
+      const double s = std::chrono::duration<double>(now - last_log).count();
+      const unsigned in = g_frames_in.load();
+      XRLOG("%.1f headset frames/s, %.1f game pictures/s", frames / s, (in - last_in) / s);
+      frames = 0;
+      last_in = in;
+      last_log = now;
+    }
+  }
+  XRLOG("session ended: the app quits");
+  if (g_vm) g_vm->DetachCurrentThread();
+  SDL_Event quit{};
+  quit.type = SDL_EVENT_QUIT;
+  SDL_PushEvent(&quit);
+}
+
+}  // namespace
+
+// android_main.cpp, before the game starts: true if there is a headset (the
+// layer's thread then runs the session).
+extern "C" bool opengp_xr_start(void) {
+  const char* home = std::getenv("OPENGP_HOME");
+  g_xr.config = read_config(std::string(home ? home : ".") + "/user/xr.ini");
+  if (!g_xr.config.enabled) return false;
+  if (const char* env = std::getenv("OPENGP_XR"); env && *env == '0') return false;
+  if (!create_instance()) return false;
+  // EGL and the session here, so that a failure leaves the game in its window;
+  // the layer's thread makes the context its own.
+  if (!create_egl()) {
+    XRLOG("no EGL context: 0x%x", eglGetError());
+    return false;
+  }
+  if (!create_actions() || !create_session()) return false;
+  eglMakeCurrent(g_xr.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+  if (JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv())) env->GetJavaVM(&g_vm);
+  XRLOG("session created");
+  const std::size_t bytes = std::size_t{kWidth} * kHeight * 4;
+  g_write.assign(bytes, 0);
+  g_ready.assign(bytes, 0);
+  g_upload.assign(bytes, 0);
+  g_active = true;
+  std::thread(run).detach();
+  return true;
+}
+
+// The launcher, every loop: OpenGP's menu is open.
+extern "C" void opengp_xr_set_menu(bool open) { g_menu_open = open; }
+
+// The launcher, before the renderer starts (runtime/app/launcher.cpp).
+extern "C" bool opengp_xr_active(unsigned* width, unsigned* height) {
+  if (!g_active) return false;
+  *width = kWidth;
+  *height = kHeight;
+  return true;
+}
+
+// The renderer's sink (video::Renderer::set_xr_output), on the render thread:
+// rows from the top, turned over for GL (row 0 at the bottom).
+extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height) {
+  if (width != kWidth || height != kHeight) return;
+  const std::size_t row = std::size_t{width} * 4;
+  for (unsigned y = 0; y < height; ++y)
+    std::memcpy(g_write.data() + (height - 1 - y) * row, rgba + std::size_t{y} * row, row);
+  {
+    std::lock_guard lock(g_frame_mutex);
+    std::swap(g_write, g_ready);
+    g_ready_new = true;
+  }
+  g_frames_in.fetch_add(1);
+}

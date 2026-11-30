@@ -1,0 +1,71 @@
+// OpenGP Quest: the game (libmain.so, built from the repository's CMake project with the C++
+// recompiled from your own disc on this machine) in SDL's Android activity, with an OpenXR layer
+// for Meta Quest. See android/README.md: the host tools are built first (build/host).
+plugins {
+    id 'com.android.application'
+}
+
+def repoDir = rootProject.projectDir.parentFile
+def hostDir = new File(repoDir, 'build/host')
+def hostRecomp = new File(hostDir, 'tools/gekkorecomp/gekkorecomp.exe')
+if (!hostRecomp.isFile()) hostRecomp = new File(hostDir, 'tools/gekkorecomp/gekkorecomp')
+def hostGlslang = new File(hostDir, '_deps/glslang-build/StandAlone/glslang.exe')
+if (!hostGlslang.isFile()) hostGlslang = new File(hostDir, '_deps/glslang-build/StandAlone/glslang')
+
+android {
+    namespace 'io.github.opengp.quest'
+    compileSdk 35
+    ndkVersion '29.0.14206865'
+
+    defaultConfig {
+        applicationId 'io.github.opengp.quest'
+        minSdk 29
+        targetSdk 35
+        versionCode 1
+        versionName '0.1'
+        ndk {
+            abiFilters 'arm64-v8a'
+        }
+        externalNativeBuild {
+            cmake {
+                arguments '-DANDROID_STL=c++_shared',
+                        "-DOPENGP_HOST_GEKKORECOMP=${hostRecomp.absolutePath.replace(File.separatorChar, (char) '/')}",
+                        "-DOPENGP_GLSLANG=${hostGlslang.absolutePath.replace(File.separatorChar, (char) '/')}",
+                        '-DCMAKE_BUILD_TYPE=Release'
+                targets 'opengp-mkgp2'
+            }
+        }
+    }
+
+    buildFeatures {
+        prefab true
+    }
+
+    externalNativeBuild {
+        cmake {
+            path 'src/main/cpp/CMakeLists.txt'
+            version '3.31.6'
+        }
+    }
+
+    buildTypes {
+        debug {
+            // The generated code is far too slow unoptimised: the native side is always Release.
+            jniDebuggable false
+        }
+        release {
+            minifyEnabled false
+        }
+    }
+
+    packagingOptions {
+        jniLibs {
+            useLegacyPackaging true
+        }
+    }
+}
+
+dependencies {
+    // The Khronos OpenXR loader (Apache 2.0): its library in the APK, its headers by prefab.
+    implementation 'org.khronos.openxr:openxr_loader_for_android:1.1.63'
+}
