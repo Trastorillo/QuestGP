@@ -90,7 +90,15 @@ function(opengp_game dir)
   opengp_generated_code_options(${dir}_recomp)
 
   list(TRANSFORM OPENGP_GAME_OWN_SOURCES PREPEND ${src}/ OUTPUT_VARIABLE own_sources)
-  add_executable(${executable} ${own_sources} ${OPENGP_GAMES_COMMON})
+  if(ANDROID)
+    # Android: libmain.so, which SDL's activity loads (android/), with the
+    # shell's sources and libraries (OPENGP_ANDROID_SOURCES / _LIBS).
+    add_library(${executable} SHARED ${own_sources} ${OPENGP_GAMES_COMMON} ${OPENGP_ANDROID_SOURCES})
+    target_link_libraries(${executable} PRIVATE ${OPENGP_ANDROID_LIBS})
+    set_target_properties(${executable} PROPERTIES OUTPUT_NAME main)
+  else()
+    add_executable(${executable} ${own_sources} ${OPENGP_GAMES_COMMON})
+  endif()
   target_link_libraries(${executable} PRIVATE ${dir}_recomp opengp_app opengp_warnings)
   target_include_directories(${executable} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/common)
   target_compile_definitions(${executable} PRIVATE
@@ -101,5 +109,9 @@ function(opengp_game dir)
   set_target_properties(${executable} PROPERTIES RUNTIME_OUTPUT_DIRECTORY ${bin})
 endfunction()
 
-opengp_game(mkgp2)  # Mario Kart Arcade GP 2 (USA, GGPE02): the main game
-opengp_game(mkgp1)  # Mario Kart Arcade GP (USA, GGPE01)
+if(NOT ANDROID OR NOT OPENGP_ANDROID_GAME STREQUAL "mkgp1")
+  opengp_game(mkgp2)  # Mario Kart Arcade GP 2 (USA, GGPE02): the main game
+endif()
+if(NOT ANDROID OR OPENGP_ANDROID_GAME STREQUAL "mkgp1")
+  opengp_game(mkgp1)  # Mario Kart Arcade GP (USA, GGPE01)
+endif()

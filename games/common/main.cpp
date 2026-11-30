@@ -14,7 +14,12 @@
 #include "status.h"
 #include "ppc_recomp_shared.h"
 
+#ifdef __ANDROID__
+// The Android shell's SDL_main calls it (android/app/src/main/cpp/android_main.cpp).
+extern "C" int opengp_game_main(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
   app::Game game;
   game.id = OPENGP_GAME_ID;
   game.title = OPENGP_GAME_TITLE;
