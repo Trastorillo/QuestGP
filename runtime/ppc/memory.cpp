@@ -23,6 +23,11 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <android/sharedmem.h>
+#include <linux/memfd.h>
+#include <sys/syscall.h>
+#endif
 #endif
 
 namespace ppc {
@@ -68,7 +73,15 @@ bool GuestMemory::init(u32 mem1_size, std::string* error) {
   }
   base_ = static_cast<u8*>(reserved);
 
-#ifdef __linux__
+#if defined(__ANDROID__)
+  // Bionic's memfd_create() wrapper is API 30+; the Quest's kernel has the
+  // system call (minSdk 29). ASharedMemory as a fallback (sized at creation).
+  mem1_fd_ = static_cast<int>(syscall(__NR_memfd_create, "opengp-mem1", MFD_CLOEXEC));
+  if (mem1_fd_ < 0) {
+    mem1_fd_ = ASharedMemory_create("opengp-mem1", mem1_size);
+    if (mem1_fd_ >= 0) goto mapped_backing;
+  }
+#elif defined(__linux__)
   mem1_fd_ = memfd_create("opengp-mem1", MFD_CLOEXEC);
 #else
   // Other POSIX systems: an unlinked shared-memory object.
@@ -82,6 +95,9 @@ bool GuestMemory::init(u32 mem1_size, std::string* error) {
     shutdown();
     return false;
   }
+#if defined(__ANDROID__)
+mapped_backing:
+#endif
   for (u32 view : {MEM1_CACHED, MEM1_UNCACHED}) {
     void* p = mmap(base_ + view, mem1_size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
                    mem1_fd_, 0);

@@ -3,6 +3,7 @@
 #include "app/paths.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <thread>
@@ -103,6 +104,11 @@ bool lock_user_dir(const fs::path& user_dir, const std::string& game_id) {
 }
 
 fs::path home_dir() {
+#ifdef __ANDROID__
+  // The app's folder on shared storage (Android/data/<package>/files), set
+  // by the Android shell before the game starts (android/app/src/main/cpp).
+  if (const char* home = std::getenv("OPENGP_HOME"); home && *home) return os::utf8_path(home);
+#endif
 #ifdef OPENGP_PACKAGE
   return executable_dir();
 #else

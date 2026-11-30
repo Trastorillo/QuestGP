@@ -29,7 +29,7 @@
 #include <fcntl.h>
 #include <initializer_list>
 #include <unistd.h>
-#if __has_include(<execinfo.h>)
+#if __has_include(<execinfo.h>) && (!defined(__ANDROID__) || __ANDROID_API__ >= 33)
 #include <execinfo.h>
 #define OPENGP_HAVE_BACKTRACE 1
 #endif

@@ -21,6 +21,11 @@
 #include <unistd.h>
 #endif
 
+#ifdef __ANDROID__
+// android/app/src/main/cpp/android_main.cpp
+[[noreturn]] void opengp_android_restart(const std::vector<std::string>& args);
+#endif
+
 namespace os {
 
 namespace {
@@ -120,6 +125,12 @@ void restart_process([[maybe_unused]] const std::string& argv0, const std::vecto
   CloseHandle(pi.hThread);
   CloseHandle(pi.hProcess);
   std::_Exit(0);
+#elif defined(__ANDROID__)
+  // An app cannot exec itself: the Android shell writes the arguments where
+  // the next start reads them and has the system start the app again
+  // (android/app/src/main/cpp/android_main.cpp).
+  (void)argv0;
+  opengp_android_restart(args);
 #else
   std::vector<char*> argv;
   argv.push_back(const_cast<char*>(argv0.c_str()));
