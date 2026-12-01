@@ -24,6 +24,7 @@
 #include "sample_frag.h"
 #include "tev_frag.h"
 #include "tev_frag_early.h"
+#include "tev_frag_immersive.h"
 #include "tev_vert.h"
 
 // The same shaders in the Metal Shading Language (see OPENGP_METAL_SHADERS).
@@ -34,6 +35,8 @@ extern const unsigned char kTevFragMsl[];
 extern const std::size_t kTevFragMsl_size;
 extern const unsigned char kTevFragEarlyMsl[];
 extern const std::size_t kTevFragEarlyMsl_size;
+extern const unsigned char kTevFragImmersiveMsl[];
+extern const std::size_t kTevFragImmersiveMsl_size;
 extern const unsigned char kFullscreenVertMsl[];
 extern const std::size_t kFullscreenVertMsl_size;
 extern const unsigned char kCopyFragMsl[];
@@ -156,7 +159,7 @@ Renderer::~Renderer() {
   for (auto& [k, s] : samplers_) SDL_ReleaseGPUSampler(device_, s);
   for (SDL_GPUGraphicsPipeline* p : {copy_pipeline_, present_pipeline_, capture_pipeline_, read_color_pipeline_, read_depth_pipeline_})
     if (p) SDL_ReleaseGPUGraphicsPipeline(device_, p);
-  for (SDL_GPUShader* s : {tev_vs_, tev_fs_, tev_fs_early_, fullscreen_vs_, copy_fs_, color_fs_, blit_fs_, sample_fs_})
+  for (SDL_GPUShader* s : {tev_vs_, tev_fs_, tev_fs_early_, tev_fs_immersive_, fullscreen_vs_, copy_fs_, color_fs_, blit_fs_, sample_fs_})
     if (s) SDL_ReleaseGPUShader(device_, s);
   for (SDL_GPUSampler* s : {linear_, nearest_})
     if (s) SDL_ReleaseGPUSampler(device_, s);
@@ -276,12 +279,13 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
   tev_vs_ = shader(OPENGP_SHADER(kTevVert), false, 0, 1);
   tev_fs_ = shader(OPENGP_SHADER(kTevFrag), true, 8, 2);
   tev_fs_early_ = shader(OPENGP_SHADER(kTevFragEarly), true, 8, 2);
+  tev_fs_immersive_ = shader(OPENGP_SHADER(kTevFragImmersive), true, 8, 2);
   fullscreen_vs_ = shader(OPENGP_SHADER(kFullscreenVert), false, 0, 1);
   copy_fs_ = shader(OPENGP_SHADER(kCopyFrag), true, 1, 1);
   color_fs_ = shader(OPENGP_SHADER(kColorFrag), true, 0, 1);
   blit_fs_ = shader(OPENGP_SHADER(kBlitFrag), true, 1, 0);
   sample_fs_ = shader(OPENGP_SHADER(kSampleFrag), true, 1, 0);
-  if (!tev_vs_ || !tev_fs_ || !tev_fs_early_ || !fullscreen_vs_ || !copy_fs_ || !color_fs_ || !blit_fs_ || !sample_fs_) {
+  if (!tev_vs_ || !tev_fs_ || !tev_fs_early_ || !tev_fs_immersive_ || !fullscreen_vs_ || !copy_fs_ || !color_fs_ || !blit_fs_ || !sample_fs_) {
     *error = std::string("could not create shaders: ") + SDL_GetError();
     return false;
   }
@@ -389,7 +393,9 @@ bool Renderer::resize_efb(u32 width) {
 
 SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key) {
   if (auto it = tev_pipelines_.find(key.bits); it != tev_pipelines_.end()) return it->second;
-  SDL_GPUGraphicsPipeline* pipeline = make_tev_pipeline(key.bits, field(key.bits, 22, 1) ? tev_fs_early_ : tev_fs_);
+  // Bit 30 (not a GX bit): the immersive depth variant (no early depth test: it writes the depth).
+  SDL_GPUGraphicsPipeline* pipeline =
+      make_tev_pipeline(key.bits, field(key.bits, 30, 1) ? tev_fs_immersive_ : field(key.bits, 22, 1) ? tev_fs_early_ : tev_fs_);
   if (!pipeline) std::fprintf(stderr, "[video] pipeline %08X: %s\n", key.bits, SDL_GetError());
   tev_pipelines_.emplace(key.bits, pipeline);
   return pipeline;
@@ -481,8 +487,10 @@ void Renderer::spec_worker() {
       uid = spec_queue_.front();
       spec_queue_.pop_front();
     }
-    const bool early = field(uid.key, 22, 1);
-    const ShaderCode base = early ? OPENGP_SHADER(kTevFragEarly) : OPENGP_SHADER(kTevFrag);
+    const bool early = field(uid.key, 22, 1), immersive = field(uid.key, 30, 1);
+    const ShaderCode base = immersive ? OPENGP_SHADER(kTevFragImmersive)
+                            : early   ? OPENGP_SHADER(kTevFragEarly)
+                                      : OPENGP_SHADER(kTevFrag);
     const std::vector<u32> spirv = specialise_spirv(base.spirv, base.spirv_size / 4, uid.v, kSpecCount);
     SDL_GPUShaderCreateInfo info{};
     info.code = reinterpret_cast<const Uint8*>(spirv.data());
@@ -759,20 +767,25 @@ void Renderer::end_pass() {
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (immersive_frame_ && eye_ != 0 && (!d.perspective || d.screen_layer) && draw_to_picture_) return;  // the picture's 2D: not in the room
   const gx::DrawState& s = f.states[d.state];
+  const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_;
+  gx::PipelineKey key = s.pipeline;
+  if (immersive_depth) key.bits |= 1u << 30;
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
-  if (specialise_ && !msl_ && d.state < spec_memo_.size()) {
+  if (specialise_ && !msl_ && d.state < spec_memo_.size() && !immersive_depth) {
     SDL_GPUGraphicsPipeline*& memo = spec_memo_[d.state];
     if (memo == reinterpret_cast<SDL_GPUGraphicsPipeline*>(1)) memo = specialised(s.pipeline, f.uniforms[s.uniforms]);
     pipeline = memo;
+  } else if (specialise_ && !msl_ && immersive_depth) {
+    pipeline = specialised(key, f.uniforms[s.uniforms]);
   }
-  if (!pipeline) pipeline = tev_pipeline(s.pipeline);
+  if (!pipeline) pipeline = tev_pipeline(key);
   // Diagnosis (xr.ini debug_depth = 1): the immersive picture's 3D draws
   // without the depth test, to tell what the depth hides from what never
   // arrives.
   if (immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && debug_no_depth_) {
-    gx::PipelineKey key = s.pipeline;
-    key.bits &= ~(1u << 17);
-    pipeline = tev_pipeline(key);
+    gx::PipelineKey debug_key = key;
+    debug_key.bits &= ~(1u << 17);
+    pipeline = tev_pipeline(debug_key);
   }
   if (!pipeline) return;
   if (pipeline != bound_pipeline_) {

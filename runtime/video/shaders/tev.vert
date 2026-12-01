@@ -42,9 +42,17 @@ layout(set = 1, binding = 0, std140) uniform Stereo {
 layout(location = 0) out vec4 v_color0;
 layout(location = 1) out vec4 v_color1;
 layout(location = 2) out vec3 v_tex[8];
+// The immersive mode: the vertex in the game camera's view space and the
+// draw's depth function (near distance, a, b), for the fragment shader's
+// variant that computes the game's depth per fragment (tev.frag,
+// IMMERSIVE_DEPTH). Zero otherwise.
+layout(location = 10) out vec3 v_view;
+layout(location = 11) flat out vec3 v_depthfn;
 
 void main() {
   vec4 pos = in_pos + camera;
+  v_view = vec3(0.0);
+  v_depthfn = vec3(0.0);
   if (immersive.x != 0.0) {
     vec3 v = vec3(unproject.x * pos.x + unproject.y * pos.w, unproject.z * pos.y + unproject.w * pos.w, -pos.w);
     // The depth is the game's function of the view depth (its fog, its depth
@@ -54,13 +62,14 @@ void main() {
     // plane (the bridge's planks under the camera) keeps its order too: the
     // game's depths go to [1/64, 1] and those nearer to [0, 1/64), by their
     // distance (all held at 0 before, the planks lost to what lies under them).
-    float r = max(length(v), 1e-4);
-    float near_r = immersive.z > 0.0 ? max(-immersive.w / immersive.z, 1e-4) : 1e-4;
-    const float kNearBand = 1.0 / 64.0;
-    float game_depth = r >= near_r ? kNearBand + (1.0 - kNearBand) * clamp(immersive.z + immersive.w / r, 0.0, 1.0)
-                                   : kNearBand * r / near_r;
+    // The depth itself is computed per fragment (tev.frag, IMMERSIVE_DEPTH):
+    // the game's depth is not affine across the eye's picture, and a large
+    // triangle (the bridge's deck) interpolated from its corners came out
+    // behind what lay under it. Here only a depth inside the clip range.
+    v_view = v;
+    v_depthfn = vec3(immersive.z > 0.0 ? max(-immersive.w / immersive.z, 1e-4) : 1e-4, immersive.z, immersive.w);
     pos = view_proj * vec4(v * immersive.y, 1.0);
-    pos.z = game_depth * pos.w;
+    pos.z = 0.5 * pos.w;
   } else if (stereo.z != 0.0) {
     // In front of the screen's plane the shift eases toward the cap instead of
     // stopping at it (a hard stop flattened the nearest ground onto one plane).

@@ -338,6 +338,7 @@ class Renderer {
   SDL_GPUShader* tev_vs_ = nullptr;
   SDL_GPUShader* tev_fs_ = nullptr;
   SDL_GPUShader* tev_fs_early_ = nullptr;
+  SDL_GPUShader* tev_fs_immersive_ = nullptr;
   SDL_GPUShader* fullscreen_vs_ = nullptr;
   SDL_GPUShader* copy_fs_ = nullptr;
   SDL_GPUShader* color_fs_ = nullptr;

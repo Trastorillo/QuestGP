@@ -20,6 +20,23 @@ layout(location = 2) in vec3 v_tex[8];
 
 layout(location = 0) out vec4 out_color;
 
+#ifdef IMMERSIVE_DEPTH
+// The immersive mode (tev.vert): the game's depth function of the distance
+// from its camera, per fragment, written as the fragment's depth and read
+// by the fog (what gl_FragCoord.z gives otherwise). What is nearer than the
+// game's near plane keeps its order in [0, 1/64).
+layout(location = 10) in vec3 v_view;
+layout(location = 11) flat in vec3 v_depthfn;
+float frag_depth() {
+  float r = max(length(v_view), 1e-4);
+  const float kNearBand = 1.0 / 64.0;
+  return r >= v_depthfn.x ? kNearBand + (1.0 - kNearBand) * clamp(v_depthfn.y + v_depthfn.z / r, 0.0, 1.0)
+                          : kNearBand * r / v_depthfn.x;
+}
+#else
+float frag_depth() { return gl_FragCoord.z; }
+#endif
+
 layout(set = 2, binding = 0) uniform sampler2D tex0;
 layout(set = 2, binding = 1) uniform sampler2D tex1;
 layout(set = 2, binding = 2) uniform sampler2D tex2;
@@ -554,7 +571,7 @@ void main() {
   uint fog_param3 = misc_fog3();
   uint fog_fn = bitfieldExtract(fog_param3, 21, 3);
   if (fog_fn != 0u) {
-    int zcoord = clamp(int(gl_FragCoord.z * 16777216.0), 0, 0xFFFFFF);
+    int zcoord = clamp(int(frag_depth() * 16777216.0), 0, 0xFFFFFF);
     float ze;
     if (bitfieldExtract(fog_param3, 20, 1) == 0u) {
       ze = (fog_f.x * 16777216.0) / float(fog_i.y - (zcoord >> fog_i.w));  // perspective
@@ -594,4 +611,7 @@ void main() {
   out_color.rgb = vec3(result.rgb) / 255.0;
   uint dst_alpha = misc2_dst_alpha();
   out_color.a = dst_alpha != 0u ? float(bitfieldExtract(dst_alpha, 0, 8)) / 255.0 : float(result.a) / 255.0;
+#ifdef IMMERSIVE_DEPTH
+  gl_FragDepth = frag_depth();
+#endif
 }
