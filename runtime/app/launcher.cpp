@@ -1159,10 +1159,13 @@ int run(const Game& game, int argc, char** argv) {
         static auto next_memory_log = std::chrono::steady_clock::now();
         if (std::chrono::steady_clock::now() >= next_memory_log) {
           next_memory_log = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-          std::fprintf(stderr, "[memory] textures %u (%.1f MB), pooled %u (%.1f MB), pipelines %u\n",
+          std::fprintf(stderr,
+                       "[memory] textures %u (%.1f MB), pooled %u (%.1f MB), pipelines %u; frame: %zu draws, %zu clears, "
+                       "%zu copies, %zu readbacks, %zu vertices, scale %u, render %.1f ms\n",
                        renderer.live_textures(), renderer.live_texture_bytes() / 1048576.0,
                        renderer.pooled_textures(), renderer.pooled_texture_bytes() / 1048576.0,
-                       renderer.live_pipelines());
+                       renderer.live_pipelines(), frame->draws.size(), frame->clears.size(), frame->copies.size(),
+                       frame->readbacks.size(), frame->vertices.size(), renderer.scale(), render_ns / 1e6);
         }
 #endif
         last_present = std::chrono::steady_clock::now();

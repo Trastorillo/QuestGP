@@ -1104,7 +1104,11 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   // The headset's 3D screen: the frame's commands are played once per eye
   // (the EFB copies too, so effects stay per eye), each eye's XFB presented
   // after its pass. The CPU's EFB readbacks are only answered by the first.
-  const bool stereo = xr_sink_ && stereo_on_ && present_xfb && f.xfb;
+  // A frame with nothing in perspective (2D screens) looks the same to both
+  // eyes: drawn once, as the flat screen.
+  bool any_perspective = false;
+  for (const gx::DrawCmd& d : f.draws) any_perspective |= d.perspective;
+  const bool stereo = xr_sink_ && stereo_on_ && present_xfb && f.xfb && any_perspective;
   if (stereo) choose_focus(f);
   const int passes = stereo ? 2 : 1;
   auto xfb = textures_.end();

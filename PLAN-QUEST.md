@@ -46,6 +46,30 @@ Port de [OpenGP](https://github.com/OpenGP-dev/OpenGP) (recompilación estática
 - **Memoria arreglada:** la memoria de GPU crecía ~30 MB/s hasta dejar el visor sin RAM (3,6 GB en 90 s). Sin el swapchain de una ventana nada limitaba los fotogramas en cola. Ahora el renderer espera para no tener más de 2 en vuelo. Además la ISO ya no se carga entera en RAM en Android (480 MB menos). Resultado: unos 630 MB estables tras más de 3 minutos.
 - La carpeta de datos debe crearla la app: si adb crea `files/` antes, la app no ve la ISO.
 
+## 0.2 (01-12-2026): pantalla 3D
+- Cada fotograma se dibuja dos veces (ojo izquierdo y derecho). `tev.vert` desplaza solo los draws en perspectiva: `x += s·(w − foco)`. Es la proyección del propio juego vista desde un ojo movido de lado en espacio de vista, con convergencia en el foco.
+  - El foco es automático: percentil 30 de la profundidad de los vértices en perspectiva, suavizado.
+  - Lo ortográfico (HUD, menús, 2D) queda en el plano de la pantalla.
+  - Los fotogramas sin nada en perspectiva se dibujan una sola vez.
+  - Las copias del EFB se rehacen por ojo, así que los efectos son coherentes en cada ojo. Las lecturas del EFB por la CPU solo las responde el ojo izquierdo.
+- La capa XR recibe los dos ojos lado a lado: un swapchain de 2880x1080 y un quad por ojo.
+- Controles: grip derecho + stick derecho cambia la fuerza; grip derecho + clic del stick derecho activa o quita el 3D. En `xr.ini`: `stereo` y `stereo_strength` (0,02 por defecto, máximo 0,035).
+- El escritorio no cambia: sin estéreo el shader deja la posición intacta. Probado: renderer, máquina y launcher compilan con clang-cl.
+- **Medido en el Quest 3 (3 min):** memoria estable en unos 750 MB (la 0.1, 630 MB).
+  - En 3D, las pantallas 2D van a ~59 fps, pero en carrera (demo del attract) el juego baja a 30–40 fps y la GPU está al 75–99 % a 545 MHz.
+  - A veces el visor cae a ~60 Hz, y en picos a 21. Eso molesta.
+  - En plano: 59 fps y GPU al 59 %.
+  - Probado con resolución interna 1 en 3D: 40–56 fps, no compensa.
+- **Pendiente para que el 3D vaya a 60:**
+  1. Shaders TEV especializados por combinación (hoy es un ubershader con bucles: lo más caro por píxel).
+  2. Quitar el readback por CPU con AHardwareBuffer compartido entre Vulkan y GLES (o un swapchain Vulkan de OpenXR).
+  3. Menos store/load del EFB en GPU de tiles: cada copia del EFB cierra y reabre el render pass a resolución completa.
+  4. Bajar la resolución solo del segundo ojo, o resolución dinámica según la carga de la GPU.
+- Redibujar el último fotograma a 90 Hz con la pose nueva (fase 3): `render()` ya separa los comandos del fotograma por pasada. Haría falta guardar el último `gx::Frame` (hoy se devuelve a la cola) y los parámetros de proyección (hoy solo hay `perspective` por draw; la posición de vista se reconstruye de `clip` y `proj`).
+
+## GP 1
+Usa el mismo runtime: hay que generar su C++ (`tools/setup.py` con su ISO + gekkorecomp del PC), compilar `mkgp1` como segunda librería (`libmain` por juego o un selector) y buscar su ISO en `ISO/`. Cálculo: media sesión, unos 30 MB más de APK.
+
 ## Qué falta comprobar / puede fallar
 1. **Primer arranque en el visor (lo más importante).** Comprobar:
    - Que SDL3 crea el dispositivo Vulkan sin ventana reclamada.
