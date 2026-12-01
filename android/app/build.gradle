@@ -10,6 +10,10 @@ def hostDir = new File(repoDir, 'build/host')
 def hostRecomp = new File(hostDir, 'tools/gekkorecomp/gekkorecomp.exe')
 if (!hostRecomp.isFile()) hostRecomp = new File(hostDir, 'tools/gekkorecomp/gekkorecomp')
 def hostGlslang = new File(hostDir, '_deps/glslang-build/StandAlone/glslang.exe')
+// The games built: those whose main.dol was extracted (tools/setup.py).
+def nativeTargets = ['main', 'opengp_xr']
+if (new File(repoDir, 'orig/GGPE02/sys/main.dol').isFile()) nativeTargets << 'opengp-mkgp2'
+if (new File(repoDir, 'orig/GGPE01/sys/main.dol').isFile()) nativeTargets << 'opengp-mkgp1'
 if (!hostGlslang.isFile()) hostGlslang = new File(hostDir, '_deps/glslang-build/StandAlone/glslang')
 
 android {
@@ -32,7 +36,7 @@ android {
                         "-DOPENGP_HOST_GEKKORECOMP=${hostRecomp.absolutePath.replace(File.separatorChar, (char) '/')}",
                         "-DOPENGP_GLSLANG=${hostGlslang.absolutePath.replace(File.separatorChar, (char) '/')}",
                         '-DCMAKE_BUILD_TYPE=Release'
-                targets 'main', 'opengp_xr', 'opengp-mkgp2', 'opengp-mkgp1'
+                targets(*nativeTargets)
             }
         }
     }

@@ -83,13 +83,25 @@ constexpr GameInfo kGames[] = {
     {"mkgp1", "GGPE01", "GP", "Mario Kart Arcade GP (2005)"},
 };
 
-// The games whose image is in ISO/: by the disc's ID, else by its file name
-// (converted dumps with a placeholder header: "GP 2" or "GP2" in the name
-// is GP 2, else GP).
+// Whether lib<name>.so is in the APK (next to this library).
+bool library_present(const char* name) {
+  Dl_info info{};
+  if (!dladdr(reinterpret_cast<void*>(&library_present), &info) || !info.dli_fname) return true;
+  const fs::path dir = fs::path(info.dli_fname).parent_path();
+  std::error_code ec;
+  return fs::exists(dir / ("lib" + std::string(name) + ".so"), ec);
+}
+
+// The games whose image is in ISO/ or private/ (and subfolders, as the
+// runtime's find_image looks): by the disc's ID, else by its file name
+// (converted dumps with a placeholder header: "ARCADE GP 2" or "GP2" is
+// GP 2, "ARCADE GP" GP). Only games built into the APK.
 std::vector<int> games_present() {
   bool found[2] = {false, false};
   std::error_code ec;
-  for (fs::directory_iterator it(g_home + "/ISO", ec), end; !ec && it != end; it.increment(ec)) {
+  for (const char* folder : {"/ISO", "/private"})
+  for (fs::recursive_directory_iterator it(g_home + folder, fs::directory_options::skip_permission_denied, ec), end;
+       !ec && it != end; it.increment(ec)) {
     std::string ext = it->path().extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
     if (ext != ".iso" && ext != ".gcm") continue;
@@ -102,14 +114,14 @@ std::vector<int> games_present() {
     if (game < 0) {
       std::string name = it->path().filename().string();
       std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::toupper(c); });
-      if (name.find("GP 2") != std::string::npos || name.find("GP2") != std::string::npos) game = 0;
-      else if (name.find("GP") != std::string::npos) game = 1;
+      if (name.find("ARCADE GP 2") != std::string::npos || name.find("GP2") != std::string::npos) game = 0;
+      else if (name.find("ARCADE GP") != std::string::npos) game = 1;
     }
     if (game >= 0) found[game] = true;
   }
   std::vector<int> out;
   for (int g = 0; g < 2; ++g)
-    if (found[g]) out.push_back(g);
+    if (found[g] && library_present(kGames[g].name)) out.push_back(g);
   return out;
 }
 
@@ -170,7 +182,8 @@ int main(int argc, char* argv[]) {
   if (game.empty()) {
     const std::vector<int> present = games_present();
     if (present.empty()) {
-      game = kGames[0].name;  // the game says that its image is missing
+      // The game built into the APK says that its image is missing.
+      game = library_present(kGames[0].name) ? kGames[0].name : kGames[1].name;
     } else {
       const std::string last = xr_ini_value("game");
       int preselect = 0;
@@ -181,6 +194,11 @@ int main(int argc, char* argv[]) {
         if (last == kGames[present[i]].name) preselect = static_cast<int>(i);
       }
       const int chosen = opengp_xr_choose_game(titles.data(), lines.data(), static_cast<int>(present.size()), preselect);
+      if (chosen < 0) {
+        std::fprintf(stderr, "[android] the app quits before a game was chosen\n");
+        std::fflush(stdout);
+        std::_Exit(0);
+      }
       game = kGames[present[chosen]].name;
       if (game != last) opengp_xr_save_value("game", game.c_str());
     }

@@ -70,6 +70,18 @@ Port de [OpenGP](https://github.com/OpenGP-dev/OpenGP) (recompilación estática
 ## GP 1
 Usa el mismo runtime: hay que generar su C++ (`tools/setup.py` con su ISO + gekkorecomp del PC), compilar `mkgp1` como segunda librería (`libmain` por juego o un selector) y buscar su ISO en `ISO/`. Cálculo: media sesión, unos 30 MB más de APK.
 
+## 0.3 (01-12-2026): GP 1 y selector
+- GP 1 y GP 2 en el mismo APK. Cada juego es una librería con su propio runtime (`libmkgp2.so` y `libmkgp1.so`), y las dos se enlazan con `libopengp_xr.so`, que lleva la capa XR, el selector y la parte de Android.
+- `libmain.so` arranca la capa XR y muestra en la pantalla gigante los juegos que tienen su ISO en `ISO/` o `private/`, también en subcarpetas.
+  - Detecta cada juego por el ID del disco o, si no, por el nombre del fichero.
+  - Se elige con el stick y se entra con A o el gatillo derecho. La elección cuenta al soltar, para que la pulsación no le llegue al juego.
+  - Recuerda el último en `xr.ini` (`game`).
+  - Si la sesión XR termina con el selector abierto, la app sale.
+- Un reinicio del juego (menú de test) vuelve al mismo juego sin preguntar: `#game=` en `restart-args.txt`.
+- Gradle compila solo los juegos cuyo `main.dol` se ha extraído.
+- Todo lo de VR (3D, escala, profundidad, mandos, memoria) es común a los dos.
+- Instalada el 01-12 con las dos ISO en las gafas. El selector se ve, y GP 2 arrancó desde él y corrió a ~50–60 fps. Las correcciones que encontró la revisión van en el commit siguiente, todavía sin instalar.
+
 ## Qué falta comprobar / puede fallar
 1. **Primer arranque en el visor (lo más importante).** Comprobar:
    - Que SDL3 crea el dispositivo Vulkan sin ventana reclamada.

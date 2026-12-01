@@ -826,6 +826,7 @@ void run() {
     }
   }
   XRLOG("session ended: the app quits");
+  game_select_abort();
   if (g_vm) g_vm->DetachCurrentThread();
   SDL_Event quit{};
   quit.type = SDL_EVENT_QUIT;
