@@ -50,9 +50,15 @@ void main() {
     // The depth is the game's function of the view depth (its fog, its depth
     // tests and decal offsets stay as they were), taken of the distance from
     // the camera instead: right in every direction the player looks, also
-    // beside and behind the game camera (what is in front of its near plane
-    // is held at the nearest depth, never cut away).
-    float game_depth = clamp(immersive.z + immersive.w / max(length(v), 1e-4), 0.0, 1.0);
+    // beside and behind the game camera. What is nearer than the game's near
+    // plane (the bridge's planks under the camera) keeps its order too: the
+    // game's depths go to [1/64, 1] and those nearer to [0, 1/64), by their
+    // distance (all held at 0 before, the planks lost to what lies under them).
+    float r = max(length(v), 1e-4);
+    float near_r = immersive.z > 0.0 ? max(-immersive.w / immersive.z, 1e-4) : 1e-4;
+    const float kNearBand = 1.0 / 64.0;
+    float game_depth = r >= near_r ? kNearBand + (1.0 - kNearBand) * clamp(immersive.z + immersive.w / r, 0.0, 1.0)
+                                   : kNearBand * r / near_r;
     pos = view_proj * vec4(v * immersive.y, 1.0);
     pos.z = game_depth * pos.w;
   } else if (stereo.z != 0.0) {
