@@ -809,7 +809,15 @@ void Renderer::push_stereo(const gx::DrawCmd& d) {
     u[8] = 1.0f;
     u[9] = kart > 0.0f ? immersive_kart_ / kart : 0.01f;
     std::memcpy(&u[12], d.unproject, sizeof(d.unproject));
-    std::memcpy(&u[16], immersive_vp_[eye_ > 0 ? 1 : 0], sizeof(float) * 16);
+    // The eye's projection x view, then the picture's rectangle in the EFB:
+    // x' = sx x + ox w, y' = sy y + oy w (rows 0 and 1 from rows 0, 1 and 3).
+    const float* vp = immersive_vp_[eye_ > 0 ? 1 : 0];
+    for (int c = 0; c < 4; ++c) {
+      u[16 + c * 4 + 0] = immersive_rect_[0] * vp[c * 4 + 0] + immersive_rect_[2] * vp[c * 4 + 3];
+      u[16 + c * 4 + 1] = immersive_rect_[1] * vp[c * 4 + 1] + immersive_rect_[3] * vp[c * 4 + 3];
+      u[16 + c * 4 + 2] = vp[c * 4 + 2];
+      u[16 + c * 4 + 3] = vp[c * 4 + 3];
+    }
   }
   if (stereo_pushed_ && std::memcmp(u, pushed_stereo_, sizeof(u)) == 0) return;
   SDL_PushGPUVertexUniformData(cmd_, 0, u, sizeof(u));
@@ -1067,11 +1075,16 @@ u64 Renderer::redraw(u64 at_ns) {
   if (!cmd) return 0;
   const auto xfb = last_xfb_ ? textures_.find(last_xfb_) : textures_.end();
   const Texture* right = xfb != textures_.end() && xfb->second.texture ? &xfb->second : nullptr;
-  if (xr_sink_ && last_stereo_ && stereo_.on && right && xr_left_xfb_) {
-    // Both eyes again (the menu over a paused game).
+  if (xr_sink_ && last_stereo_ && (stereo_.on || immersive_last_tag_) && right && xr_left_xfb_) {
+    // Both eyes again (the menu over a paused game), immersive as they were.
     const Texture left{xr_left_xfb_, xr_left_w_, xr_left_h_};
+    const unsigned tag = immersive_tag_;
+    immersive_frame_ = immersive_last_tag_ != 0;
+    immersive_tag_ = immersive_last_tag_;
     present(cmd, &left, last_aspect_, -1, false);
     present(cmd, right, last_aspect_, 1, true);
+    immersive_frame_ = false;
+    immersive_tag_ = tag;
   } else {
     present(cmd, right, last_aspect_);
   }
@@ -1308,6 +1321,20 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   const bool stereo = xr_sink_ && (stereo_.on || immersive_frame_) && present_xfb && f.xfb && any_perspective;
   const bool camera = xr_sink_ && stereo_.camera != 1.0f && any_perspective;
   if (stereo || camera || immersive_frame_) choose_focus(f);
+  if (immersive_frame_) {
+    // The XFB copy's source rectangle (what the picture shows of the EFB).
+    immersive_rect_[0] = immersive_rect_[1] = 1.0f;
+    immersive_rect_[2] = immersive_rect_[3] = 0.0f;
+    for (const gx::CopyCmd& c : f.copies) {
+      if (c.dest != f.xfb || c.src_width == 0 || c.src_height == 0) continue;
+      const float E = static_cast<float>(f.efb_width), H = static_cast<float>(gx::kEfbHeight);
+      immersive_rect_[0] = c.src_width / E;
+      immersive_rect_[1] = c.src_height / H;
+      immersive_rect_[2] = (2.0f * c.src_x + c.src_width) / E - 1.0f;
+      immersive_rect_[3] = 1.0f - (2.0f * c.src_y + c.src_height) / H;
+    }
+  }
+  immersive_last_tag_ = immersive_frame_ ? immersive_tag_ : 0;
   // The camera moved back so that what it looks at (the focus: the kart) is
   // `camera` times as far; the screen's plane where the kart then is, moved
   // so that the kart comes out to the world scale's distance (its disparity:

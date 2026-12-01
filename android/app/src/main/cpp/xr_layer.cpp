@@ -138,6 +138,7 @@ std::mutex g_eyes_mutex;
 EyePair g_eye_ring[16];
 unsigned g_eye_tag = 0;
 OpengpXrEyes g_eyes_latest{};
+EyePair g_shown_eyes;  // the shown picture's (the layer's thread)
 
 // Projection (+y up, depth 0..1) times the inverse of the eye's pose.
 void eye_view_proj(const XrPosef& pose, const XrFovf& fov, float* out) {
@@ -861,6 +862,13 @@ void upload_picture() {
     g_xr.shown_stereo = g_upload_stereo;
     g_xr.shown_menu = g_upload_menu;
     g_xr.shown_tag = g_upload_tag;
+    // Its eyes, taken now: the ring moves on while the picture stays.
+    if (g_upload_tag) {
+      std::lock_guard lock(g_eyes_mutex);
+      const EyePair& pair = g_eye_ring[g_upload_tag % 16];
+      g_shown_eyes = pair;
+      if (pair.tag != g_upload_tag) g_xr.shown_tag = 0;
+    }
     g_uploads.fetch_add(1);
   }
 }
@@ -943,8 +951,7 @@ void frame() {
                                                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
   bool immersive = false;
   if (g_xr.shown_tag) {
-    std::lock_guard lock(g_eyes_mutex);
-    const EyePair& pair = g_eye_ring[g_xr.shown_tag % 16];
+    const EyePair& pair = g_shown_eyes;
     if (pair.tag == g_xr.shown_tag) {
       immersive = true;
       for (int e = 0; e < 2; ++e) {

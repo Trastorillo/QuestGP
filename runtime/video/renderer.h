@@ -255,6 +255,10 @@ class Renderer {
   float immersive_vp_[2][16] = {};
   float immersive_kart_ = 2.0f;
   bool immersive_frame_ = false;  // this frame is drawn immersive
+  unsigned immersive_last_tag_ = 0;  // the last frame's, for redraw()
+  // The XFB copy's rectangle in the EFB as an NDC transform (x, y scale,
+  // x, y offset): the eyes' field is the picture's, not the EFB's.
+  float immersive_rect_[4] = {1, 1, 0, 0};
   unsigned xr_tag_frame_ = 0;     // the picture being recorded's tag
   bool stereo_pushed_ = false;
   void push_stereo(const gx::DrawCmd& d);
