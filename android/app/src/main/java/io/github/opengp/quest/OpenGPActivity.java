@@ -2,7 +2,11 @@
 package io.github.opengp.quest;
 
 import android.content.Intent;
+import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Environment;
+import android.provider.Settings;
 
 import org.libsdl.app.SDLActivity;
 
@@ -24,6 +28,31 @@ public class OpenGPActivity extends SDLActivity {
             new java.io.File(files, "user").mkdirs();
         }
         super.onCreate(savedInstanceState);
+        // The disc images may be in the headset's Downloads folder: that needs
+        // "all files access". Asked for once, only when the app's own ISO
+        // folder holds no image (it can also be given with adb: appops set
+        // io.github.opengp.quest MANAGE_EXTERNAL_STORAGE allow).
+        if (Build.VERSION.SDK_INT >= 30 && !Environment.isExternalStorageManager() && !hasOwnImage(files)
+                && !getPreferences(MODE_PRIVATE).getBoolean("asked_all_files", false)) {
+            getPreferences(MODE_PRIVATE).edit().putBoolean("asked_all_files", true).apply();
+            try {
+                startActivity(new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + getPackageName())));
+            } catch (Exception e) {
+                // No such screen: the images go in Android/data/io.github.opengp.quest/files/ISO.
+            }
+        }
+    }
+
+    private static boolean hasOwnImage(java.io.File files) {
+        if (files == null) return false;
+        java.io.File[] list = new java.io.File(files, "ISO").listFiles();
+        if (list == null) return false;
+        for (java.io.File f : list) {
+            String n = f.getName().toLowerCase();
+            if (n.endsWith(".iso") || n.endsWith(".gcm")) return true;
+        }
+        return false;
     }
 
     // The native side's restart (os::restart_process): the arguments are already written; this

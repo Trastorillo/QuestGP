@@ -92,16 +92,28 @@ bool library_present(const char* name) {
   return fs::exists(dir / ("lib" + std::string(name) + ".so"), ec);
 }
 
-// The games whose image is in ISO/ or private/ (and subfolders, as the
-// runtime's find_image looks): by the disc's ID, else by its file name
-// (converted dumps with a placeholder header: "ARCADE GP 2" or "GP2" is
-// GP 2, "ARCADE GP" GP). Only games built into the APK.
+// The headset's Downloads folder (shared storage; reading the player's files
+// there needs the "all files access" permission, OpenGPActivity asks).
+constexpr const char* kDownloads = "/storage/emulated/0/Download";
+
+// Each game's image: in ISO/ or private/ (and subfolders, as the runtime's
+// find_image looks), else in the headset's Downloads (and its subfolders):
+// by the disc's ID, else by its file name (converted dumps with a placeholder
+// header: "ARCADE GP 2" or "GP2" is GP 2, "ARCADE GP" GP). Only games built
+// into the APK.
+std::string g_image[2];  // the image found for each game ("" none)
+
 std::vector<int> games_present() {
   bool found[2] = {false, false};
+  const std::string folders[] = {g_home + "/ISO", g_home + "/private", kDownloads};
+  for (const std::string& folder : folders) {
   std::error_code ec;
-  for (const char* folder : {"/ISO", "/private"})
-  for (fs::recursive_directory_iterator it(g_home + folder, fs::directory_options::skip_permission_denied, ec), end;
+  for (fs::recursive_directory_iterator it(folder, fs::directory_options::skip_permission_denied, ec), end;
        !ec && it != end; it.increment(ec)) {
+    if (it.depth() > 3) {
+      it.disable_recursion_pending();
+      continue;
+    }
     std::string ext = it->path().extension().string();
     std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
     if (ext != ".iso" && ext != ".gcm") continue;
@@ -117,8 +129,16 @@ std::vector<int> games_present() {
       if (name.find("ARCADE GP 2") != std::string::npos || name.find("GP2") != std::string::npos) game = 0;
       else if (name.find("ARCADE GP") != std::string::npos) game = 1;
     }
-    if (game >= 0) found[game] = true;
+    if (game >= 0 && !found[game]) {
+      found[game] = true;
+      g_image[game] = it->path().string();
+      std::fprintf(stderr, "[android] %s: %s\n", kGames[game].name, g_image[game].c_str());
+    }
   }
+  }
+  std::error_code ec;
+  if (!fs::is_directory(kDownloads, ec) || fs::is_empty(kDownloads, ec))
+    std::fprintf(stderr, "[android] the Downloads folder is not readable (no all files access) or empty\n");
   std::vector<int> out;
   for (int g = 0; g < 2; ++g)
     if (found[g] && library_present(kGames[g].name)) out.push_back(g);
@@ -181,8 +201,8 @@ int main(int argc, char* argv[]) {
   if (opengp_xr_start()) std::fprintf(stderr, "[android] headset layer started\n");
   else std::fprintf(stderr, "[android] no headset: playing in the window\n");
 
+  const std::vector<int> present = games_present();
   if (game.empty()) {
-    const std::vector<int> present = games_present();
     if (present.empty()) {
       // The game built into the APK says that its image is missing.
       game = library_present(kGames[0].name) ? kGames[0].name : kGames[1].name;
@@ -219,6 +239,15 @@ int main(int argc, char* argv[]) {
 
   std::vector<std::string> args;
   args.push_back(argc > 0 && argv[0] ? argv[0] : ("opengp-" + game));
+  // The image found (ISO/ or Downloads), unless a restart names one.
+  bool has_iso = false;
+  for (const std::string& a : restart_args) has_iso = has_iso || a == "--iso";
+  for (int g = 0; g < 2; ++g) {
+    if (!has_iso && game == kGames[g].name && !g_image[g].empty()) {
+      args.push_back("--iso");
+      args.push_back(g_image[g]);
+    }
+  }
   for (std::string& a : restart_args) args.push_back(a);
   for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
   std::vector<char*> cargs;

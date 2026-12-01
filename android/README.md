@@ -39,6 +39,10 @@ adb shell mkdir -p /sdcard/Android/data/io.github.opengp.quest/files/ISO
 adb push "Mario Kart Arcade GP 2 (USA).iso" /sdcard/Android/data/io.github.opengp.quest/files/ISO/
 ```
 
+The images can also be in the headset's **Download** folder (or a subfolder): the app looks there too,
+which needs "all files access" (the app asks once when its own ISO folder is empty; or
+`adb shell appops set --uid io.github.opengp.quest MANAGE_EXTERNAL_STORAGE allow`).
+
 Start "OpenGP Quest" from the library (Unknown sources). Logs: `adb logcat -s OpenGP OpenGP-XR SDL`.
 
 The app's folder is `Android/data/io.github.opengp.quest/files`: `ISO/` holds the image, `user/`
