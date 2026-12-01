@@ -146,6 +146,8 @@ class Renderer {
   u32 live_textures() const { return static_cast<u32>(textures_.size()); }
   u32 live_pipelines() const { return static_cast<u32>(tev_pipelines_.size() + clear_pipelines_.size()); }
   u64 live_texture_bytes() const;
+  u64 pooled_texture_bytes() const { return texture_pool_bytes_; }
+  u32 pooled_textures() const { return static_cast<u32>(texture_pool_.size()); }
 
  private:
   struct Texture {
@@ -196,6 +198,10 @@ class Renderer {
   XrSlot xr_slots_[kXrSlots];
   int xr_next_ = 0, xr_recorded_ = -1;
   u64 xr_serial_ = 0;
+  // Without a window's swapchain nothing holds the CPU back: the last
+  // frames' fences, waited for to keep at most this many in flight.
+  std::deque<std::shared_ptr<SDL_GPUFence>> xr_in_flight_;
+  static constexpr std::size_t kXrFramesInFlight = 2;
   void xr_download(SDL_GPUCommandBuffer* cmd);
   void xr_fenced(std::shared_ptr<SDL_GPUFence> fence);
   void xr_deliver(bool wait_all);

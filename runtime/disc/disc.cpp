@@ -48,6 +48,9 @@ Image::~Image() {
 
 void Image::preload() {
   if (!file_ || memory_) return;
+#ifdef __ANDROID__
+  return;  // Quest: the system's file cache, not 480 MB of the app's own memory
+#endif
   memory_.reset(new (std::nothrow) u8[size_]);
   if (!memory_) return;  // not enough memory: everything stays on the file
   preload_thread_ = std::thread([this] {

@@ -1035,11 +1035,19 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
 
   // Submit, with a fence if downloads were recorded. Wait for it if the
   // guest thread is waiting for a readback, or for a screenshot.
-  if (unfenced_reads_.empty() && !capture_.transfer && xr_recorded_ < 0) {
+  if (unfenced_reads_.empty() && !capture_.transfer && xr_recorded_ < 0 && !xr_sink_) {
     SDL_SubmitGPUCommandBuffer(cmd);
   } else if (SDL_GPUFence* raw = SDL_SubmitGPUCommandBufferAndAcquireFence(cmd)) {
     std::shared_ptr<SDL_GPUFence> fence(raw, [device = device_](SDL_GPUFence* p) { SDL_ReleaseGPUFence(device, p); });
     xr_fenced(fence);
+    if (xr_sink_) {
+      xr_in_flight_.push_back(fence);
+      while (xr_in_flight_.size() > kXrFramesInFlight) {
+        SDL_GPUFence* oldest = xr_in_flight_.front().get();
+        SDL_WaitForGPUFences(device_, true, &oldest, 1);
+        xr_in_flight_.pop_front();
+      }
+    }
     bool urgent = capture_.transfer != nullptr;
     for (PendingRead& r : unfenced_reads_) {
       urgent = urgent || r.request->urgent;

@@ -1147,6 +1147,16 @@ int run(const Game& game, int argc, char** argv) {
       }
       if (frame->xfb) {
         g_rendered.fetch_add(1);
+#ifdef __ANDROID__
+        static auto next_memory_log = std::chrono::steady_clock::now();
+        if (std::chrono::steady_clock::now() >= next_memory_log) {
+          next_memory_log = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+          std::fprintf(stderr, "[memory] textures %u (%.1f MB), pooled %u (%.1f MB), pipelines %u\n",
+                       renderer.live_textures(), renderer.live_texture_bytes() / 1048576.0,
+                       renderer.pooled_textures(), renderer.pooled_texture_bytes() / 1048576.0,
+                       renderer.live_pipelines());
+        }
+#endif
         last_present = std::chrono::steady_clock::now();
         if (last_present >= next_performance_status) {
           next_performance_status = last_present + std::chrono::seconds(1);

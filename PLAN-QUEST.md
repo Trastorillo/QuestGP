@@ -41,7 +41,12 @@ Port de [OpenGP](https://github.com/OpenGP-dev/OpenGP) (recompilación estática
   El force feedback del volante se convierte en vibración.
 - **Manifest de Quest:** categoría VR + IMMERSIVE_HMD en el filtro del launcher, `supportedDevices` quest3, quest3s y questpro, y headtracking.
 
-### Qué falta comprobar / puede fallar
+### 01-12-2026: probado en el Quest 3
+- Arranca: Vulkan, audio, 90 Hz, juego a ~59 fps, mandos Touch como mando.
+- **Memoria arreglada:** la memoria de GPU crecía ~30 MB/s hasta dejar el visor sin RAM (3,6 GB en 90 s). Sin el swapchain de una ventana nada limitaba los fotogramas en cola. Ahora el renderer espera para no tener más de 2 en vuelo. Además la ISO ya no se carga entera en RAM en Android (480 MB menos). Resultado: unos 630 MB estables tras más de 3 minutos.
+- La carpeta de datos debe crearla la app: si adb crea `files/` antes, la app no ve la ISO.
+
+## Qué falta comprobar / puede fallar
 1. **Primer arranque en el visor (lo más importante).** Comprobar:
    - Que SDL3 crea el dispositivo Vulkan sin ventana reclamada.
    - Que la sesión XR arranca y se ve la pantalla.
