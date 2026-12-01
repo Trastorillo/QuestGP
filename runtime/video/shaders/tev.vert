@@ -70,6 +70,15 @@ void main() {
     v_depthfn = vec3(immersive.z > 0.0 ? max(-immersive.w / immersive.z, 1e-4) : 1e-4, immersive.z, immersive.w);
     pos = view_proj * vec4(v * immersive.y, 1.0);
     pos.z = 0.5 * pos.w;
+    if (stereo.y != 0.0) {
+      // Far from the camera (gx::DrawCmd::near_camera false): per vertex is
+      // close enough, and keeps the GPU's early depth test.
+      float r = max(length(v), 1e-4);
+      const float kNearBand = 1.0 / 64.0;
+      float game_depth = r >= v_depthfn.x ? kNearBand + (1.0 - kNearBand) * clamp(v_depthfn.y + v_depthfn.z / r, 0.0, 1.0)
+                                          : kNearBand * r / v_depthfn.x;
+      pos.z = game_depth * pos.w;
+    }
   } else if (stereo.z != 0.0) {
     // In front of the screen's plane the shift eases toward the cap instead of
     // stopping at it (a hard stop flattened the nearest ground onto one plane).

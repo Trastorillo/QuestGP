@@ -767,7 +767,7 @@ void Renderer::end_pass() {
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (immersive_frame_ && eye_ != 0 && (!d.perspective || d.screen_layer) && draw_to_picture_) return;  // the picture's 2D: not in the room
   const gx::DrawState& s = f.states[d.state];
-  const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_;
+  const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && d.near_camera;
   gx::PipelineKey key = s.pipeline;
   if (immersive_depth) key.bits |= 1u << 30;
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
@@ -838,6 +838,7 @@ void Renderer::push_stereo(const gx::DrawCmd& d) {
     u[9] = kart > 0.0f ? immersive_kart_ / kart : 0.01f;
     u[10] = d.depth[0];
     u[11] = d.depth[1];
+    u[1] = d.near_camera ? 0.0f : 1.0f;  // far from the camera: the depth per vertex (tev.vert)
     std::memcpy(&u[12], d.unproject, sizeof(d.unproject));
     // The eye's projection x view, then the picture's rectangle in the EFB:
     // x' = sx x + ox w, y' = sy y + oy w (rows 0 and 1 from rows 0, 1 and 3).

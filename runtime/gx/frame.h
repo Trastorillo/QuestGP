@@ -129,6 +129,10 @@ struct DrawCmd {
   // (placed in the room it would hang in front of the player and hide what
   // lies behind it).
   bool screen_layer = false;
+  // Some vertex lies behind or near the camera (within 16 near distances):
+  // the immersive mode computes its depth per fragment (exact for large
+  // triangles there); elsewhere per vertex is close enough and cheaper.
+  bool near_camera = false;
   bool operator==(const DrawCmd&) const = default;
 };
 
