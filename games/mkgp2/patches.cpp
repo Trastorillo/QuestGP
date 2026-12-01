@@ -122,7 +122,14 @@ PPC_FUNC(fn_80138184) {
   const gekko::u32 frustum = ctx.gpr[3];
   widescreen::widen_frustum(ctx);
   __imp__fn_80138184(ctx, base);
-  widescreen::loosen_frustum(frustum, base);
+  widescreen::frustum_built(frustum, base);
+}
+
+// The end of a frame (the XFB copy): the culling frustums moved out for the
+// headset (widescreen.h).
+PPC_FUNC(GXCopyDisp) {
+  widescreen::frustums_update(base);
+  __imp__GXCopyDisp(ctx, base);
 }
 
 // A race starts: going back in the menus after it stays in its play.

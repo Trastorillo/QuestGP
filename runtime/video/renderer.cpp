@@ -1349,7 +1349,10 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   // distance; with the camera moved back (any mode), what lies between it
   // and where the game's camera is.
   float margin = 0.0f;
-  if (immersive_frame_ && camera_focus_ > 0.0f) margin = 2.0f * (camera_focus_ + camera_back_);
+  if (immersive_frame_ && camera_focus_ > 0.0f) {
+    const u32 around = gx::Frontend::g_cull_widen.load(std::memory_order_relaxed);
+    margin = around >= 2 ? 1e7f : around == 1 ? 3.0f * (camera_focus_ + camera_back_) : 0.0f;
+  }
   else if (camera_back_ > 0.0f) margin = 1.5f * camera_back_;
   gx::Frontend::g_cull_margin.store(margin, std::memory_order_relaxed);
   // The camera moved back so that what it looks at (the focus: the kart) is

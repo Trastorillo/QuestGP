@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <vector>
 
 #include "gx/frontend.h"
 #include "ppc/context.h"
@@ -48,51 +49,87 @@ inline void widen_frustum(ppc::Context& ctx) {
   }
 }
 
-// After the builder (the immersive mode): the frustum (four planes, a
-// normalised normal and a distance each, at +0x00..+0x3C; the near and far
-// values at +0x40, +0x44) moved out by gx::Frontend::g_cull_margin, so that
-// what passes beside, under and just behind the camera (the track's surface
-// at the camera's height) is still drawn. Each plane moves away from the
-// frustum's inside (found with a point straight ahead), the near value back.
-inline void loosen_frustum(gekko::u32 frustum, gekko::u8* base) {
-  const float margin = gx::Frontend::g_cull_margin.load(std::memory_order_relaxed);
-  if (!frustum || margin <= 0.0f) return;
-  auto rd = [&](gekko::u32 a) {
-    const gekko::u8* p = base + a;
-    const gekko::u32 v = (gekko::u32{p[0]} << 24) | (gekko::u32{p[1]} << 16) | (gekko::u32{p[2]} << 8) | p[3];
-    float f;
-    std::memcpy(&f, &v, 4);
-    return f;
-  };
-  auto wr = [&](gekko::u32 a, float f) {
-    gekko::u32 v;
-    std::memcpy(&v, &f, 4);
-    gekko::u8* p = base + a;
-    p[0] = static_cast<gekko::u8>(v >> 24), p[1] = static_cast<gekko::u8>(v >> 16);
-    p[2] = static_cast<gekko::u8>(v >> 8), p[3] = static_cast<gekko::u8>(v);
-  };
-  // Straight ahead: -z or +z, whichever more planes have inside.
+// The headset (gx::Frontend::g_cull_margin): the games build their frustums
+// (four planes: a normalised normal and a distance each, at +0x00..+0x3C)
+// once, as a camera is set up, so they are remembered here as they are built
+// and moved out every frame (at the game's GXCopyDisp, from their own
+// distances): each plane away from the frustum's inside (found with a point
+// straight ahead) by the margin, so that what passes beside, under and just
+// behind the camera is still drawn (a margin of 0: as built).
+struct Frustum {
+  gekko::u32 addr;
+  float d[4];     // the planes' distances as built
+  float sign[4];  // which side is inside
+  float n[4][3];  // the normals: still these, or the memory is something else now (left alone)
+};
+inline std::vector<Frustum>& frustums() {
+  static std::vector<Frustum> list;
+  return list;
+}
+
+inline float frustum_rd(gekko::u8* base, gekko::u32 a) {
+  const gekko::u8* p = base + a;
+  const gekko::u32 v = (gekko::u32{p[0]} << 24) | (gekko::u32{p[1]} << 16) | (gekko::u32{p[2]} << 8) | p[3];
+  float f;
+  std::memcpy(&f, &v, 4);
+  return f;
+}
+inline void frustum_wr(gekko::u8* base, gekko::u32 a, float f) {
+  gekko::u32 v;
+  std::memcpy(&v, &f, 4);
+  gekko::u8* p = base + a;
+  p[0] = static_cast<gekko::u8>(v >> 24), p[1] = static_cast<gekko::u8>(v >> 16);
+  p[2] = static_cast<gekko::u8>(v >> 8), p[3] = static_cast<gekko::u8>(v);
+}
+
+// After the builder: remember the frustum as built.
+inline void frustum_built(gekko::u32 addr, gekko::u8* base) {
+  if (!addr) return;
+  Frustum f{addr, {}, {}};
   int ahead_neg = 0;
   for (int i = 0; i < 4; ++i) {
-    const gekko::u32 pl = frustum + 16u * static_cast<gekko::u32>(i);
-    const float inside_neg = -rd(pl + 8) * 1000.0f + rd(pl + 12), inside_pos = rd(pl + 8) * 1000.0f + rd(pl + 12);
-    ahead_neg += std::fabs(inside_neg) > std::fabs(inside_pos) && inside_neg != 0.0f ? 1 : -1;
+    const gekko::u32 pl = addr + 16u * static_cast<gekko::u32>(i);
+    const float in_neg = -frustum_rd(base, pl + 8) * 1000.0f + frustum_rd(base, pl + 12);
+    const float in_pos = frustum_rd(base, pl + 8) * 1000.0f + frustum_rd(base, pl + 12);
+    ahead_neg += std::fabs(in_neg) > std::fabs(in_pos) ? 1 : -1;
   }
   const float z = ahead_neg >= 0 ? -1000.0f : 1000.0f;
-  static bool logged = false;
   for (int i = 0; i < 4; ++i) {
-    const gekko::u32 pl = frustum + 16u * static_cast<gekko::u32>(i);
-    const float inside = rd(pl + 8) * z + rd(pl + 12);
-    const float s = inside >= 0.0f ? 1.0f : -1.0f;
-    if (!logged)
-      std::fprintf(stderr, "[vr] frustum plane %d: %.3f %.3f %.3f %.3f (inside %s)\n", i, rd(pl), rd(pl + 4), rd(pl + 8),
-                   rd(pl + 12), s > 0 ? "+" : "-");
-    wr(pl + 12, rd(pl + 12) + s * margin);
+    const gekko::u32 pl = addr + 16u * static_cast<gekko::u32>(i);
+    f.d[i] = frustum_rd(base, pl + 12);
+    for (int k = 0; k < 3; ++k) f.n[i][k] = frustum_rd(base, pl + 4u * static_cast<gekko::u32>(k));
+    f.sign[i] = frustum_rd(base, pl + 8) * z + f.d[i] >= 0.0f ? 1.0f : -1.0f;
   }
-  if (!logged) {
-    std::fprintf(stderr, "[vr] frustum near %.3f far %.3f, margin %.1f\n", rd(frustum + 0x40), rd(frustum + 0x44), margin);
-    logged = true;
+  auto& list = frustums();
+  for (Frustum& e : list) {
+    if (e.addr == addr) {
+      e = f;
+      return;
+    }
   }
+  list.push_back(f);
+  std::fprintf(stderr, "[vr] frustum %08X built (%zu known): planes %.3f %.3f %.3f %.3f / %.3f %.3f %.3f %.3f\n", addr,
+               list.size(), frustum_rd(base, addr), frustum_rd(base, addr + 4), frustum_rd(base, addr + 8), f.d[0],
+               frustum_rd(base, addr + 16), frustum_rd(base, addr + 20), frustum_rd(base, addr + 24), f.d[1]);
+}
+
+// Every frame (the games' GXCopyDisp): the remembered frustums moved out by
+// the current margin, from their own distances.
+inline void frustums_update(gekko::u8* base) {
+  const float margin = gx::Frontend::g_cull_margin.load(std::memory_order_relaxed);
+  static float applied = 0.0f;
+  if (margin == applied) return;
+  for (const Frustum& f : frustums()) {
+    bool same = true;
+    for (int i = 0; i < 4 && same; ++i)
+      for (int k = 0; k < 3; ++k)
+        same = same && frustum_rd(base, f.addr + 16u * static_cast<gekko::u32>(i) + 4u * static_cast<gekko::u32>(k)) == f.n[i][k];
+    if (!same) continue;
+    for (int i = 0; i < 4; ++i) frustum_wr(base, f.addr + 16u * static_cast<gekko::u32>(i) + 12, f.d[i] + f.sign[i] * margin);
+  }
+  if ((margin > 0.0f) != (applied > 0.0f))
+    std::fprintf(stderr, "[vr] culling margin %.1f on %zu frustums\n", margin, frustums().size());
+  applied = margin;
 }
 
 }  // namespace widescreen
