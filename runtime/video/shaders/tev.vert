@@ -16,12 +16,21 @@ layout(location = 8) in vec3 in_tex5;
 layout(location = 9) in vec3 in_tex6;
 layout(location = 10) in vec3 in_tex7;
 
+// The headset's 3D screen (Renderer::set_stereo): x the eye's shift (host
+// NDC at infinity, signed), y the depth (w) that stays on the screen's plane,
+// z 1 for the eye's pass of a perspective draw. Elsewhere all 0: nothing moves.
+// Shifting x by s * (w - focus) is the game's own projection seen from an eye
+// moved sideways in view space, with the views converging at `focus`.
+layout(set = 1, binding = 0, std140) uniform Stereo { vec4 stereo; };
+
 layout(location = 0) out vec4 v_color0;
 layout(location = 1) out vec4 v_color1;
 layout(location = 2) out vec3 v_tex[8];
 
 void main() {
-  gl_Position = in_pos;
+  vec4 pos = in_pos;
+  if (stereo.z != 0.0) pos.x += stereo.x * (pos.w - stereo.y);
+  gl_Position = pos;
   v_color0 = in_color0;
   v_color1 = in_color1;
   v_tex[0] = in_tex0;

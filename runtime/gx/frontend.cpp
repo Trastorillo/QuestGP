@@ -999,12 +999,12 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   // Extend the previous draw if nothing else happened in between.
   if (!f.commands.empty() && f.commands.back().type == Command::Type::Draw) {
     DrawCmd& last = f.draws[f.commands.back().index];
-    if (last.state == state && last.first_index + last.index_count == first) {
+    if (last.state == state && last.first_index + last.index_count == first && last.perspective == xf_.perspective()) {
       last.index_count += added;
       return;
     }
   }
-  f.draws.push_back({state, first, added});
+  f.draws.push_back({state, first, added, xf_.perspective()});
   f.commands.push_back({Command::Type::Draw, static_cast<u32>(f.draws.size() - 1)});
 }
 

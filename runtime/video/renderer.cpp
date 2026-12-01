@@ -157,6 +157,8 @@ Renderer::~Renderer() {
     for (XrSlot& slot : xr_slots_)
       if (slot.transfer) SDL_ReleaseGPUTransferBuffer(device_, slot.transfer);
     if (xr_texture_) SDL_ReleaseGPUTexture(device_, xr_texture_);
+    if (xr_texture_right_) SDL_ReleaseGPUTexture(device_, xr_texture_right_);
+    if (xr_left_xfb_) SDL_ReleaseGPUTexture(device_, xr_left_xfb_);
   }
   SDL_DestroyGPUDevice(device_);
 }
@@ -227,9 +229,10 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
     t.layer_count_or_depth = 1;
     t.num_levels = 1;
     xr_texture_ = SDL_CreateGPUTexture(device_, &t);
-    SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, xr_width_ * xr_height_ * 4, 0};
+    xr_texture_right_ = SDL_CreateGPUTexture(device_, &t);
+    SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 2 * xr_width_ * xr_height_ * 4, 0};
     for (XrSlot& slot : xr_slots_) slot.transfer = SDL_CreateGPUTransferBuffer(device_, &info);
-    if (!xr_texture_ || !xr_slots_[kXrSlots - 1].transfer) {
+    if (!xr_texture_ || !xr_texture_right_ || !xr_slots_[kXrSlots - 1].transfer) {
       *error = std::string("could not create the headset's image: ") + SDL_GetError();
       return false;
     }
@@ -252,7 +255,7 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
     return false;
   }
 
-  tev_vs_ = shader(OPENGP_SHADER(kTevVert), false, 0, 0);
+  tev_vs_ = shader(OPENGP_SHADER(kTevVert), false, 0, 1);
   tev_fs_ = shader(OPENGP_SHADER(kTevFrag), true, 8, 2);
   tev_fs_early_ = shader(OPENGP_SHADER(kTevFragEarly), true, 8, 2);
   fullscreen_vs_ = shader(OPENGP_SHADER(kFullscreenVert), false, 0, 1);
@@ -583,6 +586,7 @@ void Renderer::begin_efb(SDL_GPUCommandBuffer* cmd) {
   pass_ = SDL_BeginGPURenderPass(cmd, &color, 1, &depth);
   pass_is_efb_ = true;
   bound_pipeline_ = nullptr;
+  stereo_pushed_ = false;
   pushed_uniforms_ = ~0u;
   SDL_GPUViewport vp{0, 0, static_cast<float>(efb_width_), static_cast<float>(efb_height_), 0.0f, 1.0f};
   SDL_SetGPUViewport(pass_, &vp);
@@ -615,6 +619,7 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   SDL_Rect scissor{s.scissor[0] * static_cast<int>(scale_), s.scissor[1] * static_cast<int>(scale_),
                    s.scissor[2] * static_cast<int>(scale_), s.scissor[3] * static_cast<int>(scale_)};
   SDL_SetGPUScissor(pass_, &scissor);
+  push_stereo(d.perspective);
 
   SDL_GPUTextureSamplerBinding bindings[8];
   for (u32 i = 0; i < 8; ++i) {
@@ -633,6 +638,47 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   SDL_DrawGPUIndexedPrimitives(pass_, d.index_count, 1, d.first_index, 0, 0);
 }
 
+void Renderer::push_stereo(bool perspective) {
+  const bool on = eye_ != 0 && perspective && stereo_focus_ > 0.0f;
+  const float u[4] = {on ? 0.5f * static_cast<float>(eye_) * stereo_strength_ : 0.0f, on ? stereo_focus_ : 0.0f,
+                      on ? 1.0f : 0.0f, 0.0f};
+  if (stereo_pushed_ && std::memcmp(u, pushed_stereo_, sizeof(u)) == 0) return;
+  SDL_PushGPUVertexUniformData(cmd_, 0, u, sizeof(u));
+  std::memcpy(pushed_stereo_, u, sizeof(u));
+  stereo_pushed_ = true;
+}
+
+void Renderer::choose_focus(const gx::Frame& f) {
+  // What the camera looks at is near the screen's plane: a low percentile of
+  // the perspective vertices' depth (the kart and the road just ahead), eased
+  // so that the 3D does not jump.
+  std::vector<float> depths;
+  depths.reserve(4096);
+  u32 total = 0;
+  for (const gx::DrawCmd& d : f.draws)
+    if (d.perspective) total += d.index_count;
+  if (total == 0) return;
+  const u32 step = std::max(1u, total / 4096);
+  u32 at = 0;
+  for (const gx::DrawCmd& d : f.draws) {
+    if (!d.perspective) continue;
+    for (u32 i = (step - at % step) % step; i < d.index_count; i += step) {
+      const u32 v = f.indices[d.first_index + i];
+      if (v < f.vertices.size()) {
+        const float w = f.vertices[v].pos[3];
+        if (w > 0.0f && std::isfinite(w)) depths.push_back(w);
+      }
+    }
+    at += d.index_count;
+  }
+  if (depths.size() < 16) return;
+  auto nth = depths.begin() + static_cast<std::ptrdiff_t>(depths.size() * 3 / 10);
+  std::nth_element(depths.begin(), nth, depths.end());
+  const float target = *nth;
+  if (stereo_focus_ <= 0.0f) stereo_focus_ = target;
+  else stereo_focus_ = std::exp(std::log(stereo_focus_) * 0.92f + std::log(target) * 0.08f);
+}
+
 void Renderer::clear(const gx::ClearCmd& c) {
   SDL_GPUGraphicsPipeline* pipeline = clear_pipeline(c.color, c.alpha, c.depth);
   if (!pipeline) return;
@@ -644,6 +690,7 @@ void Renderer::clear(const gx::ClearCmd& c) {
   SDL_GPUCommandBuffer* cmd = cmd_;
   const FullscreenUniforms vs{{0, 0, 1, 1}, {c.z, 0, 0, 0}};
   SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+  stereo_pushed_ = false;
   const float color[4] = {static_cast<float>(c.rgba & 0xFF) / 255.0f, static_cast<float>((c.rgba >> 8) & 0xFF) / 255.0f,
                           static_cast<float>((c.rgba >> 16) & 0xFF) / 255.0f, static_cast<float>(c.rgba >> 24) / 255.0f};
   SDL_PushGPUFragmentUniformData(cmd, 0, color, sizeof(color));
@@ -685,6 +732,7 @@ void Renderer::copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c) {
   const FullscreenUniforms vs{{c.src_x / ew, c.src_y / eh, (c.src_x + c.src_width) / ew, (c.src_y + c.src_height) / eh},
                               {0, 0, 0, 0}};
   SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+  stereo_pushed_ = false;
   CopyUniforms fs{};
   fs.pixel[0] = 1.0f / static_cast<float>(efb_height_);
   fs.pixel[1] = c.clamp_top ? (c.src_y + 0.5f) / eh : 0.0f;
@@ -700,11 +748,11 @@ void Renderer::copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c) {
   SDL_EndGPURenderPass(pass);
 }
 
-void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect) {
+void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect, int eye, bool last) {
   SDL_GPUTexture* swapchain = nullptr;
   Uint32 sw = 0, sh = 0;
   if (xr_sink_) {
-    swapchain = xr_texture_;
+    swapchain = eye > 0 ? xr_texture_right_ : xr_texture_;
     sw = xr_width_;
     sh = xr_height_;
   } else {
@@ -713,7 +761,7 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
     os::g_main_activity.set("drawing a frame");
     if (!acquired || !swapchain) return;
   }
-  if (overlay_) overlay_->prepare(cmd);
+  if (overlay_ && eye <= 0) overlay_->prepare(cmd);  // once: both eyes draw the same
   SDL_GPUColorTargetInfo target{};
   target.texture = swapchain;
   target.load_op = SDL_GPU_LOADOP_CLEAR;
@@ -732,13 +780,17 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
     SDL_BindGPUFragmentSamplers(pass, 0, &src, 1);
     const FullscreenUniforms vs{{0, 0, 1, 1}, {0, 0, 0, 0}};
     SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+    stereo_pushed_ = false;
     SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
     SDL_GPUViewport all{0, 0, static_cast<float>(sw), static_cast<float>(sh), 0, 1};
     SDL_SetGPUViewport(pass, &all);
   }
   if (overlay_) overlay_->draw(cmd, pass);
   SDL_EndGPURenderPass(pass);
-  if (xr_sink_) xr_download(cmd);
+  if (xr_sink_ && last) {
+    xr_stereo_frame_ = eye != 0;
+    xr_download(cmd);
+  }
 }
 
 void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
@@ -749,15 +801,20 @@ void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
     SDL_WaitForGPUFences(device_, true, &raw, 1);
     xr_deliver(false);
   }
+  // Stereo: both eyes side by side in the buffer (rows of 2 x width).
   SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-  SDL_GPUTextureRegion src{};
-  src.texture = xr_texture_;
-  src.w = xr_width_;
-  src.h = xr_height_;
-  src.d = 1;
-  SDL_GPUTextureTransferInfo dst{slot.transfer, 0, xr_width_, xr_height_};
-  SDL_DownloadFromGPUTexture(copy, &src, &dst);
+  const u32 row = xr_stereo_frame_ ? 2 * xr_width_ : xr_width_;
+  for (int e = 0; e < (xr_stereo_frame_ ? 2 : 1); ++e) {
+    SDL_GPUTextureRegion src{};
+    src.texture = e ? xr_texture_right_ : xr_texture_;
+    src.w = xr_width_;
+    src.h = xr_height_;
+    src.d = 1;
+    SDL_GPUTextureTransferInfo dst{slot.transfer, e ? xr_width_ * 4 : 0u, row, xr_height_};
+    SDL_DownloadFromGPUTexture(copy, &src, &dst);
+  }
   SDL_EndGPUCopyPass(copy);
+  slot.stereo = xr_stereo_frame_;
   slot.serial = ++xr_serial_;
   xr_recorded_ = xr_next_;
   xr_next_ = (xr_next_ + 1) % kXrSlots;
@@ -782,9 +839,34 @@ void Renderer::xr_deliver(bool wait_all) {
   }
   if (!newest) return;
   if (const void* p = SDL_MapGPUTransferBuffer(device_, newest->transfer, false)) {
-    xr_sink_(static_cast<const u8*>(p), xr_width_, xr_height_);
+    xr_sink_(static_cast<const u8*>(p), newest->stereo ? 2 * xr_width_ : xr_width_, xr_height_, newest->stereo);
     SDL_UnmapGPUTransferBuffer(device_, newest->transfer);
   }
+}
+
+void Renderer::keep_left_xfb(SDL_GPUCommandBuffer* cmd, const Texture& xfb) {
+  if (!xr_left_xfb_ || xr_left_w_ != xfb.width || xr_left_h_ != xfb.height) {
+    if (xr_left_xfb_) SDL_ReleaseGPUTexture(device_, xr_left_xfb_);
+    SDL_GPUTextureCreateInfo t{};
+    t.type = SDL_GPU_TEXTURETYPE_2D;
+    t.format = kColorFormat;
+    t.usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET;
+    t.width = xfb.width;
+    t.height = xfb.height;
+    t.layer_count_or_depth = 1;
+    t.num_levels = 1;
+    xr_left_xfb_ = SDL_CreateGPUTexture(device_, &t);
+    xr_left_w_ = xfb.width;
+    xr_left_h_ = xfb.height;
+    if (!xr_left_xfb_) return;
+  }
+  SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
+  SDL_GPUTextureLocation src{};
+  src.texture = xfb.texture;
+  SDL_GPUTextureLocation dst{};
+  dst.texture = xr_left_xfb_;
+  SDL_CopyGPUTextureToTexture(copy, &src, &dst, xfb.width, xfb.height, 1, false);
+  SDL_EndGPUCopyPass(copy);
 }
 
 u64 Renderer::redraw(u64 at_ns) {
@@ -792,7 +874,15 @@ u64 Renderer::redraw(u64 at_ns) {
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
   if (!cmd) return 0;
   const auto xfb = last_xfb_ ? textures_.find(last_xfb_) : textures_.end();
-  present(cmd, xfb != textures_.end() && xfb->second.texture ? &xfb->second : nullptr, last_aspect_);
+  const Texture* right = xfb != textures_.end() && xfb->second.texture ? &xfb->second : nullptr;
+  if (xr_sink_ && last_stereo_ && stereo_on_ && right && xr_left_xfb_) {
+    // Both eyes again (the menu over a paused game).
+    const Texture left{xr_left_xfb_, xr_left_w_, xr_left_h_};
+    present(cmd, &left, last_aspect_, -1, false);
+    present(cmd, right, last_aspect_, 1, true);
+  } else {
+    present(cmd, right, last_aspect_);
+  }
   // The window's image is ours by now (getting it may have waited for the
   // display): only the submit, which presents it, waits for `at_ns`.
   u64 waited = 0;
@@ -843,6 +933,7 @@ void Renderer::capture(SDL_GPUCommandBuffer* cmd, const Texture& xfb) {
   SDL_BindGPUFragmentSamplers(pass, 0, &src, 1);
   const FullscreenUniforms vs{{0, 0, 1, 1}, {0, 0, 0, 0}};
   SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+  stereo_pushed_ = false;
   SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
   SDL_EndGPURenderPass(pass);
 
@@ -918,6 +1009,7 @@ void Renderer::read_efb(SDL_GPUCommandBuffer* cmd, std::shared_ptr<gx::EfbReadba
   const float ew = static_cast<float>(efb_logical_width_), side = (ew - static_cast<float>(w)) / 2;
   const FullscreenUniforms vs{{side / ew, 0, (side + static_cast<float>(w)) / ew, 1}, {0, 0, 0, 0}};
   SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+  stereo_pushed_ = false;
   SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
   SDL_EndGPURenderPass(pass);
 
@@ -1009,25 +1101,43 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   failed_frames_ = 0;
   cmd_ = cmd;
 
-  for (const gx::Command& c : f.commands) {
-    switch (c.type) {
-      case gx::Command::Type::Draw:
-        begin_efb(cmd);
-        draw(f, f.draws[c.index]);
-        break;
-      case gx::Command::Type::Clear:
-        begin_efb(cmd);
-        clear(f.clears[c.index]);
-        break;
-      case gx::Command::Type::Copy: copy(cmd, f.copies[c.index]); break;
-      case gx::Command::Type::Readback: read_efb(cmd, f.readbacks[c.index]); break;
+  // The headset's 3D screen: the frame's commands are played once per eye
+  // (the EFB copies too, so effects stay per eye), each eye's XFB presented
+  // after its pass. The CPU's EFB readbacks are only answered by the first.
+  const bool stereo = xr_sink_ && stereo_on_ && present_xfb && f.xfb;
+  if (stereo) choose_focus(f);
+  const int passes = stereo ? 2 : 1;
+  auto xfb = textures_.end();
+  for (int pass = 0; pass < passes; ++pass) {
+    eye_ = stereo ? (pass == 0 ? -1 : 1) : 0;
+    for (const gx::Command& c : f.commands) {
+      switch (c.type) {
+        case gx::Command::Type::Draw:
+          begin_efb(cmd);
+          draw(f, f.draws[c.index]);
+          break;
+        case gx::Command::Type::Clear:
+          begin_efb(cmd);
+          clear(f.clears[c.index]);
+          break;
+        case gx::Command::Type::Copy: copy(cmd, f.copies[c.index]); break;
+        case gx::Command::Type::Readback:
+          if (pass == 0) read_efb(cmd, f.readbacks[c.index]);
+          break;
+      }
+    }
+    end_pass();
+    xfb = f.xfb ? textures_.find(f.xfb) : textures_.end();
+    if (stereo && xfb != textures_.end() && xfb->second.texture) {
+      present(cmd, &xfb->second, f.xfb_aspect, eye_, pass == passes - 1);
+      if (pass == 0) keep_left_xfb(cmd, xfb->second);
     }
   }
-  end_pass();
+  last_stereo_ = stereo;
+  eye_ = 0;
 
-  const auto xfb = f.xfb ? textures_.find(f.xfb) : textures_.end();
   if (xfb != textures_.end() && xfb->second.texture) {
-    if ((window_ || xr_sink_) && present_xfb) present(cmd, &xfb->second, f.xfb_aspect);
+    if ((window_ || xr_sink_) && present_xfb && !stereo) present(cmd, &xfb->second, f.xfb_aspect);
     if (capture_image) capture(cmd, xfb->second);
     last_xfb_ = f.xfb;
     last_aspect_ = f.xfb_aspect;

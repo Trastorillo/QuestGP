@@ -60,7 +60,8 @@
 #ifdef __ANDROID__
 // android/app/src/main/cpp/xr_layer.cpp
 extern "C" bool opengp_xr_active(unsigned* width, unsigned* height);
-extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height);
+extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo);
+extern "C" bool opengp_xr_stereo(float* strength);
 extern "C" void opengp_xr_set_menu(bool open);
 #endif
 
@@ -990,6 +991,13 @@ int run(const Game& game, int argc, char** argv) {
         if (xr) opengp_xr_set_menu(menu.is_open());
 #endif
       }
+#ifdef __ANDROID__
+      if (xr) {
+        float strength = 0.0f;
+        const bool stereo = opengp_xr_stereo(&strength);
+        renderer.set_stereo(stereo, strength);
+      }
+#endif
       os::g_main_activity.set("handling the window's events");
       SDL_Event e;
       while (SDL_PollEvent(&e)) {
@@ -1133,7 +1141,7 @@ int run(const Game& game, int argc, char** argv) {
       // its retraces are evenly spaced, and a display with a variable refresh
       // rate (FreeSync, G-Sync) shows each frame as it comes. A frame whose
       // retrace has gone by (it is late) is shown at once.
-      const bool paced = settings.even_pacing && window && frame->xfb && vi;
+      const bool paced = settings.even_pacing && window && !xr && frame->xfb && vi;
       const auto render_start = std::chrono::steady_clock::now();
       os::g_main_activity.set("drawing a frame");
       renderer.render(*frame, shoot ? &shot : nullptr, !paced);

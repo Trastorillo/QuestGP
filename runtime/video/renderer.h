@@ -114,7 +114,9 @@ class Renderer {
   // off-screen image of `width` x `height` instead of a window, read back and
   // handed to the sink a frame or two later, as RGBA8 rows from the top (on
   // the thread that renders). The window, if any, is not drawn to.
-  using XrSink = void (*)(const u8* rgba, u32 width, u32 height);
+  // With stereo (set_stereo), each picture holds both eyes side by side
+  // (left, right: `width` is twice the eye's).
+  using XrSink = void (*)(const u8* rgba, u32 width, u32 height, bool stereo);
   void set_xr_output(XrSink sink, u32 width, u32 height) {
     xr_sink_ = sink;
     xr_width_ = width;
@@ -125,6 +127,15 @@ class Renderer {
   void poll_xr_output() {
     if (xr_sink_) xr_deliver(false);
   }
+  // The headset's 3D screen: each frame drawn once per eye, perspective draws
+  // shifted (tev.vert); `strength` is the eyes' separation at infinity in
+  // host NDC (0.03 ~ a 4 m screen's 6 cm). Off: one picture for both eyes.
+  void set_stereo(bool on, float strength) {
+    stereo_on_ = on;
+    stereo_strength_ = strength;
+  }
+  // The depth the 3D screen converges at (perspective w, chosen per frame).
+  float stereo_focus() const { return stereo_focus_; }
   // Drawn over every presented frame (nullptr: nothing).
   void set_overlay(Overlay* overlay) { overlay_ = overlay; }
 
@@ -168,7 +179,18 @@ class Renderer {
   void draw(const gx::Frame& frame, const gx::DrawCmd& d);
   void clear(const gx::ClearCmd& c);
   void copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c);
-  void present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect);
+  void present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect, int eye = 0, bool last = true);
+  // The 3D screen: the eye of the current EFB pass (-1 left, 1 right, 0
+  // none), the vertex uniform last pushed for the draws, the focus.
+  bool stereo_on_ = false;
+  float stereo_strength_ = 0.02f;
+  float stereo_focus_ = 0.0f;
+  int eye_ = 0;
+  float pushed_stereo_[4] = {};
+  bool stereo_pushed_ = false;
+  void push_stereo(bool perspective);
+  void choose_focus(const gx::Frame& f);
+  void keep_left_xfb(SDL_GPUCommandBuffer* cmd, const Texture& xfb);
   void capture(SDL_GPUCommandBuffer* cmd, const Texture& xfb);
   void finish_capture(Image* image);
   // EFB peeks follow the design of Dolphin's FramebufferManager and
@@ -189,10 +211,18 @@ class Renderer {
   XrSink xr_sink_ = nullptr;
   u32 xr_width_ = 0, xr_height_ = 0;
   SDL_GPUTexture* xr_texture_ = nullptr;
+  SDL_GPUTexture* xr_texture_right_ = nullptr;  // the right eye's (stereo)
+  bool xr_stereo_frame_ = false;  // the picture being recorded holds both eyes
+  // The last stereo frame's left-eye XFB (the right eye's is last_xfb_), for
+  // redraw() to show both eyes again (the menu over a paused game).
+  SDL_GPUTexture* xr_left_xfb_ = nullptr;
+  u32 xr_left_w_ = 0, xr_left_h_ = 0;
+  bool last_stereo_ = false;
   struct XrSlot {
     SDL_GPUTransferBuffer* transfer = nullptr;
     std::shared_ptr<SDL_GPUFence> fence;
     u64 serial = 0;
+    bool stereo = false;
   };
   static constexpr int kXrSlots = 3;
   XrSlot xr_slots_[kXrSlots];

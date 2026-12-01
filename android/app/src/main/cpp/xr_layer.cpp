@@ -19,7 +19,14 @@
 //
 // user/xr.ini (optional, read at start): screen_width (metres, default 4.0),
 // screen_distance (3.2), screen_height (0: eye height; metres up or down),
-// refresh (90), wheel_degrees (the turn for full lock, 75), xr (0: off).
+// refresh (90), wheel_degrees (the turn for full lock, 75), xr (0: off),
+// stereo (1: the 3D screen, 0: flat), stereo_strength (the eyes' separation
+// at infinity, host NDC: 0.02; 0.03 is about a 4 m screen's 6 cm).
+//
+// The 3D screen (0.2): the renderer draws each frame once per eye
+// (video::Renderer::set_stereo) and hands both side by side; each eye's quad
+// shows its half. Right grip alone + right stick up/down: more or less 3D;
+// right grip + right stick click: 3D on or off.
 
 #include <EGL/egl.h>
 #include <GLES3/gl3.h>
@@ -59,6 +66,8 @@ struct Config {
   float screen_height = 0.0f;
   float refresh = 90.0f;
   float wheel_degrees = 75.0f;
+  bool stereo = true;
+  float stereo_strength = 0.02f;
   bool enabled = true;
 };
 
@@ -84,6 +93,8 @@ Config read_config(const std::string& path) {
     else if (key == "refresh" && v > 0) c.refresh = v;
     else if (key == "wheel_degrees" && v > 10) c.wheel_degrees = std::min(v, 360.0f);
     else if (key == "xr") c.enabled = v != 0.0f;
+    else if (key == "stereo") c.stereo = v != 0.0f;
+    else if (key == "stereo_strength") c.stereo_strength = std::clamp(v, 0.0f, 0.035f);
   }
   return c;
 }
@@ -93,6 +104,9 @@ Config read_config(const std::string& path) {
 std::mutex g_frame_mutex;
 std::vector<unsigned char> g_write, g_ready, g_upload;  // rows from the bottom (GL)
 bool g_ready_new = false;
+bool g_ready_stereo = false, g_upload_stereo = false;  // which hold both eyes
+std::atomic<bool> g_stereo_on{true};
+std::atomic<float> g_stereo_strength{0.02f};
 std::atomic<unsigned> g_frames_in{0};
 
 // --- The session -------------------------------------------------------------
@@ -113,6 +127,7 @@ struct Xr {
   XrSwapchain swapchain = XR_NULL_HANDLE;
   std::vector<XrSwapchainImageOpenGLESKHR> images;
   bool image_released = false;  // the swapchain has a picture to show
+  bool shown_stereo = false;    // and it holds both eyes
   XrSessionState state = XR_SESSION_STATE_UNKNOWN;
   bool running = false, exiting = false;
 
@@ -348,7 +363,7 @@ bool create_session() {
   sc.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
   sc.format = format;
   sc.sampleCount = 1;
-  sc.width = kWidth;
+  sc.width = 2 * kWidth;  // both eyes side by side
   sc.height = kHeight;
   sc.faceCount = 1;
   sc.arraySize = 1;
@@ -358,7 +373,7 @@ bool create_session() {
   g_xr.images.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
   xrEnumerateSwapchainImages(g_xr.swapchain, count, &count,
                              reinterpret_cast<XrSwapchainImageBaseHeader*>(g_xr.images.data()));
-  XRLOG("screen %ux%u (%s), %u images", kWidth, kHeight, format == GL_SRGB8_ALPHA8 ? "sRGB" : "RGBA8", count);
+  XRLOG("screen %ux%u per eye (%s), %u images", kWidth, kHeight, format == GL_SRGB8_ALPHA8 ? "sRGB" : "RGBA8", count);
   return true;
 }
 
@@ -538,8 +553,10 @@ void update_pad(XrTime time) {
 
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX, axis(steer));
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY, axis(-left.y));
-  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX, axis(right.x));
-  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY, axis(-right.y));
+  // (the right stick with the right grip alone is the 3D screen's: below)
+  const bool grip_stick = get_float(g_xr.squeeze, 1) > 0.5f && get_float(g_xr.squeeze, 0) < 0.3f;
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX, axis(grip_stick ? 0.0f : right.x));
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY, axis(grip_stick ? 0.0f : -right.y));
   // Triggers: 0..32767.
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, trigger_axis(get_float(g_xr.trigger, 0)));
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger_axis(get_float(g_xr.trigger, 1)));
@@ -549,10 +566,38 @@ void update_pad(XrTime time) {
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_START, get_bool(g_xr.y, -1));
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_GUIDE, get_bool(g_xr.menu, -1));
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_LEFT_STICK, get_bool(g_xr.stick_click, 0));
-  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK, get_bool(g_xr.stick_click, 1));
+  // The 3D screen's controls: the right grip alone with the right stick.
+  const bool right_grip_only = get_float(g_xr.squeeze, 1) > 0.5f && get_float(g_xr.squeeze, 0) < 0.3f;
+  const bool right_click = get_bool(g_xr.stick_click, 1);
+  static bool click_was = false;
+  static auto last_pad = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  const float dt = std::min(0.1f, std::chrono::duration<float>(now - last_pad).count());
+  last_pad = now;
+  if (right_grip_only) {
+    if (right_click && !click_was) {
+      g_stereo_on = !g_stereo_on.load();
+      XRLOG("3D screen %s", g_stereo_on.load() ? "on" : "off");
+    }
+    if (std::fabs(right.y) > 0.3f) {
+      const float v = std::clamp(g_stereo_strength.load() + right.y * 0.01f * dt, 0.0f, 0.035f);
+      g_stereo_strength = v;
+      static auto last_log = now;
+      if (now - last_log > std::chrono::milliseconds(500)) {
+        XRLOG("3D strength %.4f", v);
+        last_log = now;
+      }
+    }
+  }
+  // A click that toggled the 3D is not the game's until it is released.
+  static bool click_taken = false;
+  if (right_grip_only && right_click) click_taken = true;
+  if (!right_click) click_taken = false;
+  click_was = right_click;
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_RIGHT_STICK, right_click && !click_taken);
   // The right stick as a D-pad while OpenGP's menu is open (the default
   // bindings steer with the D-pad: not during a race).
-  const bool menu = g_menu_open.load();
+  const bool menu = g_menu_open.load() && !grip_stick;
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_UP, menu && right.y > 0.6f);
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN, menu && right.y < -0.6f);
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT, menu && right.x < -0.6f);
@@ -588,6 +633,7 @@ void upload_picture() {
     std::lock_guard lock(g_frame_mutex);
     if (!g_ready_new) return;
     std::swap(g_ready, g_upload);
+    std::swap(g_ready_stereo, g_upload_stereo);
     g_ready_new = false;
   }
   uint32_t index = 0;
@@ -606,12 +652,16 @@ void upload_picture() {
   {
     glBindTexture(GL_TEXTURE_2D, g_xr.images[index].image);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE, g_upload.data());
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_upload_stereo ? 2 * kWidth : kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE,
+                    g_upload.data());
     glBindTexture(GL_TEXTURE_2D, 0);
     glFlush();
   }
   XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-  if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) g_xr.image_released = true;
+  if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) {
+    g_xr.image_released = true;
+    g_xr.shown_stereo = g_upload_stereo;
+  }
 }
 
 void frame() {
@@ -624,18 +674,24 @@ void frame() {
   update_pad(fs.predictedDisplayTime);
   upload_picture();
 
-  XrCompositionLayerQuad quad{XR_TYPE_COMPOSITION_LAYER_QUAD};
-  const XrCompositionLayerBaseHeader* layers[1];
+  // One quad for both eyes, or one per eye (the 3D screen: each its half).
+  XrCompositionLayerQuad quads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
+  const XrCompositionLayerBaseHeader* layers[2];
   uint32_t layer_count = 0;
   if (fs.shouldRender && g_xr.image_released) {
-    quad.space = g_xr.local;
-    quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
-    quad.subImage.swapchain = g_xr.swapchain;
-    quad.subImage.imageRect = {{0, 0}, {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
-    quad.pose.orientation.w = 1.0f;
-    quad.pose.position = {0.0f, g_xr.config.screen_height, -g_xr.config.screen_distance};
-    quad.size = {g_xr.config.screen_width, g_xr.config.screen_width * kHeight / kWidth};
-    layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+    const int count = g_xr.shown_stereo ? 2 : 1;
+    for (int e = 0; e < count; ++e) {
+      XrCompositionLayerQuad& quad = quads[e];
+      quad.space = g_xr.local;
+      quad.eyeVisibility = count == 1 ? XR_EYE_VISIBILITY_BOTH : e == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
+      quad.subImage.swapchain = g_xr.swapchain;
+      quad.subImage.imageRect = {{static_cast<int32_t>(e * kWidth), 0},
+                                 {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
+      quad.pose.orientation.w = 1.0f;
+      quad.pose.position = {0.0f, g_xr.config.screen_height, -g_xr.config.screen_distance};
+      quad.size = {g_xr.config.screen_width, g_xr.config.screen_width * kHeight / kWidth};
+      layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+    }
   }
   XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
   ei.displayTime = fs.predictedDisplayTime;
@@ -698,13 +754,21 @@ extern "C" bool opengp_xr_start(void) {
   eglMakeCurrent(g_xr.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   if (JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv())) env->GetJavaVM(&g_vm);
   XRLOG("session created");
-  const std::size_t bytes = std::size_t{kWidth} * kHeight * 4;
+  const std::size_t bytes = std::size_t{2 * kWidth} * kHeight * 4;  // room for both eyes
+  g_stereo_on = g_xr.config.stereo;
+  g_stereo_strength = g_xr.config.stereo_strength;
   g_write.assign(bytes, 0);
   g_ready.assign(bytes, 0);
   g_upload.assign(bytes, 0);
   g_active = true;
   std::thread(run).detach();
   return true;
+}
+
+// The launcher, every loop: the 3D screen's state (Renderer::set_stereo).
+extern "C" bool opengp_xr_stereo(float* strength) {
+  *strength = g_stereo_strength.load();
+  return g_stereo_on.load();
 }
 
 // The launcher, every loop: OpenGP's menu is open.
@@ -720,14 +784,16 @@ extern "C" bool opengp_xr_active(unsigned* width, unsigned* height) {
 
 // The renderer's sink (video::Renderer::set_xr_output), on the render thread:
 // rows from the top, turned over for GL (row 0 at the bottom).
-extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height) {
-  if (width != kWidth || height != kHeight) return;
+// Stereo: both eyes side by side (width = 2 x the eye's).
+extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo) {
+  if (width != (stereo ? 2 * kWidth : kWidth) || height != kHeight) return;
   const std::size_t row = std::size_t{width} * 4;
   for (unsigned y = 0; y < height; ++y)
     std::memcpy(g_write.data() + (height - 1 - y) * row, rgba + std::size_t{y} * row, row);
   {
     std::lock_guard lock(g_frame_mutex);
     std::swap(g_write, g_ready);
+    g_ready_stereo = stereo;
     g_ready_new = true;
   }
   g_frames_in.fetch_add(1);
