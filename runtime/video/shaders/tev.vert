@@ -62,7 +62,11 @@ void main() {
     pos = view_proj * vec4(v * immersive.y, 1.0);
     pos.z = game_depth * pos.w;
   } else if (stereo.z != 0.0) {
-    pos.x += stereo.x * max(pos.w - stereo.y, -stereo.w * pos.w);
+    // In front of the screen's plane the shift eases toward the cap instead of
+    // stopping at it (a hard stop flattened the nearest ground onto one plane).
+    float d = (pos.w - stereo.y) / max(pos.w, 1e-6);
+    if (d < 0.0) d = -stereo.w * (1.0 - exp(d / max(stereo.w, 1e-3)));
+    pos.x += stereo.x * d * pos.w;
   }
   gl_Position = pos;
   v_color0 = in_color0;

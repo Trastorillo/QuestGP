@@ -1246,9 +1246,10 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
   f.indices.resize(first_index + std::size_t{max_triangles} * 3);
   u32* out = f.indices.data() + first_index;
 
+  const bool keep_faces = cull != 3 && xf_.perspective() && g_keep_faces.load(std::memory_order_relaxed);
   auto tri = [&](u32 a, u32 b, u32 c) {
     if (skip_[a] || skip_[b] || skip_[c]) return;
-    if (cull != 0) {
+    if (cull != 0 && !keep_faces) {
       if (cull == 3) return;
       const float* p0 = clip_[a].data();
       const float* p1 = clip_[b].data();

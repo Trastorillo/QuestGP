@@ -84,6 +84,9 @@ class Frontend {
   static inline std::atomic<float> g_cull_margin{0.0f};
   // The draw manager's near cull opened by this much (immersive: always).
   static inline std::atomic<float> g_near_margin{0.0f};
+  // The immersive mode: perspective triangles are not culled by their facing
+  // (the eye is not where the game camera is: the bridge's planks under it).
+  static inline std::atomic<bool> g_keep_faces{false};
 
   // Command stream input (see gx::Decoder). `cp` is the CP register file.
   void bp_write(u8 reg, u32 value);

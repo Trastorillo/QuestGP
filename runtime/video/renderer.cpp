@@ -773,6 +773,11 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   }
   SDL_Rect scissor{s.scissor[0] * static_cast<int>(scale_), s.scissor[1] * static_cast<int>(scale_),
                    s.scissor[2] * static_cast<int>(scale_), s.scissor[3] * static_cast<int>(scale_)};
+  // The immersive mode moves the picture's 3D draws to where the eye sees
+  // them: a scissor the game set around an object where its camera saw it
+  // would cut it where the player's head turns (the whole EFB instead).
+  if (immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_)
+    scissor = {0, 0, static_cast<int>(efb_width_), static_cast<int>(efb_height_)};
   SDL_SetGPUScissor(pass_, &scissor);
   push_stereo(d);
 
@@ -1360,6 +1365,7 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   float near_margin = margin;
   if (immersive_frame_ && camera_focus_ > 0.0f) near_margin = std::max(near_margin, 2.0f * (camera_focus_ + camera_back_));
   gx::Frontend::g_near_margin.store(std::min(near_margin, 1e6f), std::memory_order_relaxed);
+  gx::Frontend::g_keep_faces.store(immersive_frame_, std::memory_order_relaxed);
   // The camera moved back so that what it looks at (the focus: the kart) is
   // `camera` times as far; the screen's plane where the kart then is, moved
   // so that the kart comes out to the world scale's distance (its disparity:
