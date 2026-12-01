@@ -11,7 +11,8 @@ import org.libsdl.app.SDLActivity;
 public class OpenGPActivity extends SDLActivity {
     @Override
     protected String[] getLibraries() {
-        return new String[] { "SDL3", "main" };
+        // The games (libmkgp2.so, libmkgp1.so) are loaded by libmain once chosen.
+        return new String[] { "SDL3", "opengp_xr", "main" };
     }
 
     @Override

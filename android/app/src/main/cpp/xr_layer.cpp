@@ -45,6 +45,8 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include "game_select.h"
+
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -534,7 +536,6 @@ void release_pad() {
 void update_pad(XrTime time) {
   attach_pad();
   static bool focused = false;
-  if (!g_pad) return;
   if (g_xr.state != XR_SESSION_STATE_FOCUSED) {
     if (focused) release_pad();
     focused = false;
@@ -571,6 +572,15 @@ void update_pad(XrTime time) {
     xrGetActionStateBoolean(g_xr.session, &gi, &st);
     return st.isActive && st.currentState;
   };
+
+  // The game selector (before a game runs) takes the controllers.
+  {
+    const XrVector2f l = get_stick(0), r = get_stick(1);
+    const XrVector2f st = std::fabs(r.x) + std::fabs(r.y) > std::fabs(l.x) + std::fabs(l.y) ? r : l;
+    const bool confirm = get_bool(g_xr.a, -1) || get_float(g_xr.trigger, 1) > 0.6f;
+    if (game_select_frame(st.x, st.y, confirm)) return;
+  }
+  if (!g_pad) return;
 
   for (Hand& h : g_xr.hands) {
     XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
@@ -864,6 +874,15 @@ extern "C" bool opengp_xr_stereo(float* strength, float* popout, float* depth) {
   *strength = std::min(0.035f, g_stereo_strength.load() / g_world_scale.load());
   *popout = g_xr.config.stereo_popout;
   return g_stereo_on.load();
+}
+
+// libmain.so: one key of user/xr.ini (the game chosen).
+extern "C" void opengp_xr_save_value(const char* key, const char* value) {
+  if (g_xr_ini.empty()) {
+    const char* home = std::getenv("OPENGP_HOME");
+    g_xr_ini = std::string(home ? home : ".") + "/user/xr.ini";
+  }
+  save_xr_value(key, value);
 }
 
 // The launcher, every loop: OpenGP's menu is open.

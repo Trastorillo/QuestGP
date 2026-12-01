@@ -1,35 +1,45 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
-// OpenGP Quest's entry point: SDL's activity calls SDL_main here, which sets
-// up what a desktop build gets from its command line and console, starts the
-// headset layer (xr_layer.cpp) and runs the game (games/common/main.cpp).
+// OpenGP Quest's entry point (libmain.so): SDL's activity calls SDL_main
+// here, which sets up what a desktop build gets from its command line and
+// console, starts the headset layer (libopengp_xr.so), lets the player choose
+// a game among those whose disc image is in ISO/ (game_select.cpp), then
+// loads that game's library (libmkgp2.so or libmkgp1.so) and runs it
+// (games/common/main.cpp).
 //
 // - stdout and stderr go to logcat (tag "OpenGP").
 // - The game's folder (OPENGP_HOME, app/paths.cpp) is the app's folder on
 //   shared storage: Android/data/io.github.opengp.quest/files, with the disc
-//   image in ISO/ and the saves and settings in user/.
-// - A restart (os::restart_process: the test menu, the game's reboots) writes
-//   its arguments to restart-args.txt, has OpenGPActivity start the app again
-//   and exits; the next start reads them.
+//   images in ISO/ and the saves and settings in user/.
+// - The last game chosen is kept in user/xr.ini (game = mkgp2).
+// - A restart (android_glue.cpp) leaves restart-args.txt: the same game
+//   again with those arguments, without asking.
 
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #include <android/log.h>
-#include <jni.h>
+#include <dlfcn.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
 
-extern "C" int opengp_game_main(int argc, char** argv);
 extern "C" bool opengp_xr_start(void);
+extern "C" int opengp_xr_choose_game(const char* const* titles, const char* const* lines, int count, int preselect);
+extern "C" void opengp_xr_save_value(const char* key, const char* value);
+extern "C" void opengp_android_set_game(const char* game);
 
 namespace {
+
+namespace fs = std::filesystem;
 
 std::string g_home;
 
@@ -62,30 +72,65 @@ void forward_output_to_logcat() {
   }).detach();
 }
 
-std::string restart_file() { return g_home + "/restart-args.txt"; }
+struct GameInfo {
+  const char* name;   // the library: lib<name>.so
+  const char* id;     // the disc's ID
+  const char* title;  // on the selector
+  const char* line;
+};
+constexpr GameInfo kGames[] = {
+    {"mkgp2", "GGPE02", "GP 2", "Mario Kart Arcade GP 2 (2007)"},
+    {"mkgp1", "GGPE01", "GP", "Mario Kart Arcade GP (2005)"},
+};
+
+// The games whose image is in ISO/: by the disc's ID, else by its file name
+// (converted dumps with a placeholder header: "GP 2" or "GP2" in the name
+// is GP 2, else GP).
+std::vector<int> games_present() {
+  bool found[2] = {false, false};
+  std::error_code ec;
+  for (fs::directory_iterator it(g_home + "/ISO", ec), end; !ec && it != end; it.increment(ec)) {
+    std::string ext = it->path().extension().string();
+    std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return std::tolower(c); });
+    if (ext != ".iso" && ext != ".gcm") continue;
+    char id[7] = {};
+    std::ifstream in(it->path(), std::ios::binary);
+    in.read(id, 6);
+    int game = -1;
+    for (int g = 0; g < 2; ++g)
+      if (std::strcmp(id, kGames[g].id) == 0) game = g;
+    if (game < 0) {
+      std::string name = it->path().filename().string();
+      std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return std::toupper(c); });
+      if (name.find("GP 2") != std::string::npos || name.find("GP2") != std::string::npos) game = 0;
+      else if (name.find("GP") != std::string::npos) game = 1;
+    }
+    if (game >= 0) found[game] = true;
+  }
+  std::vector<int> out;
+  for (int g = 0; g < 2; ++g)
+    if (found[g]) out.push_back(g);
+  return out;
+}
+
+// One key of user/xr.ini ("" if absent).
+std::string xr_ini_value(const char* key) {
+  std::ifstream in(g_home + "/user/xr.ini");
+  std::string line;
+  while (std::getline(in, line)) {
+    const auto eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    auto trim = [](std::string s) {
+      const auto a = s.find_first_not_of(" \t\r");
+      const auto b = s.find_last_not_of(" \t\r");
+      return a == std::string::npos ? std::string() : s.substr(a, b - a + 1);
+    };
+    if (trim(line.substr(0, eq)) == key) return trim(line.substr(eq + 1));
+  }
+  return {};
+}
 
 }  // namespace
-
-// os::restart_process (runtime/os/reboot.cpp) on Android.
-[[noreturn]] void opengp_android_restart(const std::vector<std::string>& args) {
-  {
-    std::ofstream out(restart_file(), std::ios::binary | std::ios::trunc);
-    for (const std::string& a : args) out << a << '\n';
-  }
-  std::fprintf(stderr, "[android] restarting the app (%zu arguments)\n", args.size());
-  JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv());
-  jobject activity = static_cast<jobject>(SDL_GetAndroidActivity());
-  if (env && activity) {
-    jclass cls = env->GetObjectClass(activity);
-    jmethodID m = env->GetMethodID(cls, "restartGame", "()V");
-    if (m) env->CallVoidMethod(activity, m);
-    if (env->ExceptionCheck()) env->ExceptionClear();
-    env->DeleteLocalRef(cls);
-    env->DeleteLocalRef(activity);
-  }
-  std::fflush(stdout);
-  std::_Exit(0);
-}
 
 int main(int argc, char* argv[]) {
   forward_output_to_logcat();
@@ -93,35 +138,71 @@ int main(int argc, char* argv[]) {
   g_home = storage ? storage : "/sdcard/Android/data/io.github.opengp.quest/files";
   setenv("OPENGP_HOME", g_home.c_str(), 1);
   std::error_code ec;
-  std::filesystem::create_directories(g_home + "/ISO", ec);
-  std::filesystem::create_directories(g_home + "/user", ec);
+  fs::create_directories(g_home + "/ISO", ec);
+  fs::create_directories(g_home + "/user", ec);
   std::fprintf(stderr, "[android] OpenGP Quest, folder %s\n", g_home.c_str());
 
-  // The arguments: those of a restart, else none (the image is found in ISO/).
-  std::vector<std::string> args;
-  args.push_back(argc > 0 && argv[0] ? argv[0] : "opengp-mkgp2");
+  // A restart: the same game, with its arguments.
+  std::vector<std::string> restart_args;
+  std::string game;
   {
-    std::ifstream in(restart_file(), std::ios::binary);
+    const std::string path = g_home + "/restart-args.txt";
+    std::ifstream in(path, std::ios::binary);
     std::string line;
     bool restarted = false;
     while (in && std::getline(in, line)) {
-      args.push_back(line);
       restarted = true;
+      if (line.rfind("#game=", 0) == 0) game = line.substr(6);
+      else restart_args.push_back(line);
     }
     if (restarted) {
-      std::filesystem::remove(restart_file(), ec);
-      std::fprintf(stderr, "[android] restarted with %zu arguments\n", args.size() - 1);
+      in.close();
+      fs::remove(path, ec);
+      std::fprintf(stderr, "[android] restarted (%s) with %zu arguments\n", game.c_str(), restart_args.size());
     }
   }
-  for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
   // Settings that only make sense here.
   if (std::getenv("OPENGP_LAUNCHER") == nullptr) setenv("OPENGP_NO_CRASH_DIALOG", "1", 1);
 
   if (opengp_xr_start()) std::fprintf(stderr, "[android] headset layer started\n");
   else std::fprintf(stderr, "[android] no headset: playing in the window\n");
 
+  if (game.empty()) {
+    const std::vector<int> present = games_present();
+    if (present.empty()) {
+      game = kGames[0].name;  // the game says that its image is missing
+    } else {
+      const std::string last = xr_ini_value("game");
+      int preselect = 0;
+      std::vector<const char*> titles, lines;
+      for (std::size_t i = 0; i < present.size(); ++i) {
+        titles.push_back(kGames[present[i]].title);
+        lines.push_back(kGames[present[i]].line);
+        if (last == kGames[present[i]].name) preselect = static_cast<int>(i);
+      }
+      const int chosen = opengp_xr_choose_game(titles.data(), lines.data(), static_cast<int>(present.size()), preselect);
+      game = kGames[present[chosen]].name;
+      if (game != last) opengp_xr_save_value("game", game.c_str());
+    }
+  }
+  opengp_android_set_game(game.c_str());
+  std::fprintf(stderr, "[android] game: %s\n", game.c_str());
+
+  const std::string library = "lib" + game + ".so";
+  void* handle = dlopen(library.c_str(), RTLD_NOW);
+  using GameMain = int (*)(int, char**);
+  GameMain game_main = handle ? reinterpret_cast<GameMain>(dlsym(handle, "opengp_game_main")) : nullptr;
+  if (!game_main) {
+    std::fprintf(stderr, "[android] cannot load %s: %s\n", library.c_str(), dlerror());
+    return 1;
+  }
+
+  std::vector<std::string> args;
+  args.push_back(argc > 0 && argv[0] ? argv[0] : ("opengp-" + game));
+  for (std::string& a : restart_args) args.push_back(a);
+  for (int i = 1; i < argc; ++i) args.push_back(argv[i]);
   std::vector<char*> cargs;
   for (std::string& a : args) cargs.push_back(a.data());
   cargs.push_back(nullptr);
-  return opengp_game_main(static_cast<int>(args.size()), cargs.data());
+  return game_main(static_cast<int>(args.size()), cargs.data());
 }

@@ -1,5 +1,7 @@
-# OpenGP Quest's native side: the repository's CMake project, cross-compiled for arm64 Android,
-# with the game as libmain.so (games/CMakeLists.txt) plus the Android shell and the OpenXR layer.
+# OpenGP Quest's native side: the repository's CMake project, cross-compiled for arm64 Android.
+#   libopengp_xr.so  the headset layer (OpenXR), the game selector and the Android glue
+#   libmkgp2.so, libmkgp1.so  the games (games/CMakeLists.txt), each with its own runtime
+#   libmain.so  SDL's entry point: sets up, lets the player choose, loads the game
 cmake_minimum_required(VERSION 3.25)
 project(opengp_quest LANGUAGES C CXX)
 
@@ -19,9 +21,17 @@ set(OPENGP_BUILD_VIDEO ON CACHE BOOL "" FORCE)
 
 find_package(OpenXR REQUIRED CONFIG)
 
-set(OPENGP_ANDROID_SOURCES
-  ${CMAKE_CURRENT_SOURCE_DIR}/android_main.cpp
-  ${CMAKE_CURRENT_SOURCE_DIR}/xr_layer.cpp)
-set(OPENGP_ANDROID_LIBS OpenXR::openxr_loader EGL GLESv3 android log)
+set(OPENGP_ANDROID_LIBS opengp_xr android log)
 
 add_subdirectory(${OPENGP_ROOT} opengp)
+
+add_library(opengp_xr SHARED
+  ${CMAKE_CURRENT_SOURCE_DIR}/xr_layer.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/android_glue.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/game_select.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/ui_canvas.cpp)
+target_link_libraries(opengp_xr PRIVATE SDL3::SDL3 OpenXR::openxr_loader EGL GLESv3 android log)
+target_compile_options(opengp_xr PRIVATE -Wno-missing-field-initializers)
+
+add_library(main SHARED ${CMAKE_CURRENT_SOURCE_DIR}/android_main.cpp)
+target_link_libraries(main PRIVATE opengp_xr SDL3::SDL3 log dl)
