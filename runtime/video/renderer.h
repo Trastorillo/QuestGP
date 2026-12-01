@@ -248,6 +248,7 @@ class Renderer {
   float stereo_plane_ = 0.0f;  // this frame's convergence depth (w)
   float stereo_cap_ = 0.0f;    // and the pop-out cap
   float stereo_focus_ = 0.0f;
+  float stereo_near_ = 0.0f;  // the scene's nearest (1st percentile of the depths), eased
   int eye_ = 0;
   float pushed_stereo_[32] = {};
   bool immersive_on_ = false;

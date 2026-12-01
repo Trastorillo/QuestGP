@@ -666,7 +666,7 @@ void Menu::page_vr(MenuModel& m) {
   w::row_slider({"Distancia de la c\xC3\xA1mara", "La c\xC3\xA1mara del juego m\xC3\xA1s lejos del kart: el kart m\xC3\xA1s peque\xC3\xB1o y m\xC3\xA1s pista a la vista."},
                 &v.camera, 1.0f, 3.0f, 0.05f, "%.2f\xC3\x97");
   float scale = v.world_scale * 100.0f;
-  if (w::row_slider({"Escala del mundo", "El tama\xC3\xB1o aparente del kart: 100 % como en la pantalla; menos, una maqueta m\xC3\xA1s cerca de ti. Grip derecho + stick arriba/abajo."},
+  if (w::row_slider({"Escala del mundo", "El tama\xC3\xB1o aparente del mundo: menos acerca y achica la pantalla (todo sigue detr\xC3\xA1s de ella), como una maqueta. En inmersivo, el mundo entero. Grip derecho + stick arriba/abajo."},
                     &scale, 25.0f, 100.0f, 5.0f, "%.0f %%"))
     v.world_scale = scale / 100.0f;
 

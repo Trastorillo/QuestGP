@@ -77,9 +77,12 @@ struct Config {
   float wheel_degrees = 75.0f;
   bool stereo = true;
   float stereo_strength = 0.016f;
-  float stereo_popout = 0.2f;
+  // what comes nearer than the screen's plane (rare: the plane is at the
+  // scene's nearest) may come out as far as the background goes in: never
+  // flattened, never more than that
+  float stereo_popout = 1.0f;
   float world_scale = 1.0f;
-  float stereo_depth = 1.2f;
+  float stereo_depth = 1.0f;
   float camera_distance = 1.0f;
   int mode = -1;  // xr.ini mode (0 flat, 1 3D, 2 immersive); -1: from `stereo`
   bool enabled = true;
@@ -182,12 +185,14 @@ std::chrono::steady_clock::time_point g_view_changed;
 float g_refresh_applied = 0.0f;  // the layer's thread
 std::string g_xr_ini;
 
-// The world scale as the kart's crossed disparity: seen at `world_scale` of
-// the screen's distance (the eyes 63 mm apart), in host NDC of the screen.
-float kart_disparity(const OpengpXrView& v) {
-  const float k = std::clamp(v.world_scale, 0.25f, 1.0f);
-  return 2.0f * 0.063f * (1.0f / k - 1.0f) / std::max(v.screen_width, 0.2f);
-}
+// Nothing comes out of the 3D screen (the player's choice: what reaches it
+// looks flat or double): the world scale moves the screen instead (below).
+float kart_disparity(const OpengpXrView&) { return 0.0f; }
+
+// The world's scale on the screen: the screen closer and smaller by it, the
+// same angle, so the scene behind it (the kart on its plane) is seen nearer
+// and smaller, a model; 1: as set. The immersive mode scales the world itself.
+float screen_scale(const OpengpXrView& v) { return v.mode == 2 ? 1.0f : std::clamp(v.world_scale, 0.25f, 1.0f); }
 
 OpengpXrView view_copy() {
   std::lock_guard lock(g_view_mutex);
@@ -777,8 +782,8 @@ void update_pad(XrTime time) {
       tick(right.y * 0.8f * dt);
       view_changed_locked();
       if (log) {
-        XRLOG("world scale %.2f: the kart seen at %.2f m (the screen at %.2f m), disparity %.4f", g_view.world_scale,
-              g_view.world_scale * g_view.screen_distance, g_view.screen_distance, kart_disparity(g_view));
+        XRLOG("world scale %.2f: the screen (the kart on its plane) at %.2f m, %.2f m wide", g_view.world_scale,
+              g_view.screen_distance * screen_scale(g_view), g_view.screen_width * screen_scale(g_view));
       }
     }
     if (log) last_log = now;
@@ -979,8 +984,9 @@ void frame() {
       quad.subImage.imageRect = {{static_cast<int32_t>(e * kWidth), 0},
                                  {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
       quad.pose.orientation.w = 1.0f;
-      quad.pose.position = {0.0f, g_xr.config.screen_height, -view.screen_distance};
-      quad.size = {view.screen_width, view.screen_width * kHeight / kWidth};
+      const float k = screen_scale(view);
+      quad.pose.position = {0.0f, g_xr.config.screen_height * k, -view.screen_distance * k};
+      quad.size = {view.screen_width * k, view.screen_width * k * kHeight / kWidth};
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
     // The menu: its own panel, the same for both eyes, a little in front of
@@ -994,9 +1000,9 @@ void frame() {
       quad.subImage.imageRect = {{static_cast<int32_t>(count * kWidth), 0},
                                  {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
       quad.pose.orientation.w = 1.0f;
-      const float d = view.screen_distance * 0.97f;  // in front, the same angle
-      quad.pose.position = {0.0f, g_xr.config.screen_height * 0.97f, -d};
-      quad.size = {view.screen_width * 0.97f, view.screen_width * 0.97f * kHeight / kWidth};
+      const float k = std::max(screen_scale(view), 0.6f) * 0.97f;  // in front, the same angle
+      quad.pose.position = {0.0f, g_xr.config.screen_height * k, -view.screen_distance * k};
+      quad.size = {view.screen_width * k, view.screen_width * k * kHeight / kWidth};
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
   }
@@ -1103,6 +1109,10 @@ extern "C" bool opengp_xr_get_view(OpengpXrView* out) {
   std::lock_guard lock(g_view_mutex);
   *out = g_view;
   out->kart_disparity = kart_disparity(g_view);
+  // The background never further apart on the screen than the eyes (63 mm):
+  // the eyes would have to diverge.
+  const float width = std::max(g_view.screen_width * screen_scale(g_view), 0.2f);
+  out->effect = std::min(out->effect, 2.0f * 0.063f / width);
   return true;
 }
 

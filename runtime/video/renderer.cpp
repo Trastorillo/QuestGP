@@ -849,6 +849,11 @@ void Renderer::choose_focus(const gx::Frame& f) {
     at += d.index_count;
   }
   if (depths.size() < 16) return;
+  auto near = depths.begin() + static_cast<std::ptrdiff_t>(depths.size() / 100);
+  std::nth_element(depths.begin(), near, depths.end());
+  const float near_target = *near;
+  if (stereo_near_ <= 0.0f) stereo_near_ = near_target;
+  else stereo_near_ = std::exp(std::log(stereo_near_) * 0.85f + std::log(near_target) * 0.15f);
   auto nth = depths.begin() + static_cast<std::ptrdiff_t>(depths.size() / 20);
   std::nth_element(depths.begin(), nth, depths.end());
   const float target = *nth;
@@ -1345,10 +1350,14 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
                                           : std::exp(std::log(camera_focus_) * 0.98f + std::log(stereo_focus_) * 0.02f);
   }
   camera_back_ = camera && camera_focus_ > 0.0f ? (stereo_.camera - 1.0f) * camera_focus_ : 0.0f;
-  if (stereo && stereo_focus_ > 0.0f && stereo_.strength > 0.0f) {
-    const float kart = stereo_focus_ + camera_back_;  // the kart, the camera moved back
+  if (stereo && stereo_near_ > 0.0f && stereo_.strength > 0.0f) {
+    // The screen's plane at the scene's nearest (the camera moved back), so
+    // that everything stays behind the screen; `depth` pushes it further.
+    // Whatever still comes nearer is held at the plane (popout 0) or only
+    // that far in front.
+    const float nearest = stereo_near_ + camera_back_;
     const float pop = stereo_.kart_disparity / stereo_.strength;
-    stereo_plane_ = kart * (1.0f + pop) / std::max(stereo_.depth, 0.1f);
+    stereo_plane_ = nearest * (1.0f + pop) / std::max(stereo_.depth, 0.1f);
     stereo_cap_ = std::max(stereo_.popout, pop * 1.2f);
   } else {
     stereo_plane_ = 0.0f;
