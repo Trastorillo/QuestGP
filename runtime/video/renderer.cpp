@@ -756,7 +756,7 @@ void Renderer::end_pass() {
 }
 
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
-  if (immersive_frame_ && eye_ != 0 && !d.perspective) return;  // the 2D: not in the room
+  if (immersive_frame_ && eye_ != 0 && !d.perspective && draw_to_picture_) return;  // the picture's 2D: not in the room
   const gx::DrawState& s = f.states[d.state];
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
   if (specialise_ && !msl_ && d.state < spec_memo_.size()) {
@@ -793,9 +793,10 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
 }
 
 void Renderer::push_stereo(const gx::DrawCmd& d) {
-  const bool immersive = immersive_frame_ && eye_ != 0 && d.perspective;
-  const bool on = !immersive && eye_ != 0 && d.perspective && stereo_plane_ > 0.0f;
-  const bool camera = d.perspective && camera_back_ != 0.0f;
+  const bool picture = draw_to_picture_;
+  const bool immersive = immersive_frame_ && eye_ != 0 && d.perspective && picture;
+  const bool on = !immersive && eye_ != 0 && d.perspective && picture && stereo_plane_ > 0.0f;
+  const bool camera = d.perspective && picture && camera_back_ != 0.0f;
   float u[32] = {on ? 0.5f * static_cast<float>(eye_) * stereo_.strength : 0.0f,
                       on ? stereo_plane_ : 0.0f,
                       on ? 1.0f : 0.0f,
@@ -1363,6 +1364,22 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     stereo_plane_ = 0.0f;
   }
   const int passes = stereo ? 2 : 1;
+  // Which commands draw the picture: going back from the XFB copy, until a
+  // texture copy that clears the EFB after it (what came before drew a
+  // texture: the kart's shadow map, a reflection).
+  to_picture_.assign(f.commands.size(), true);
+  if (stereo || camera) {
+    bool picture = true;
+    for (std::size_t i = f.commands.size(); i-- > 0;) {
+      const gx::Command& c = f.commands[i];
+      if (c.type == gx::Command::Type::Copy) {
+        const gx::CopyCmd& copy = f.copies[c.index];
+        if (copy.dest == f.xfb) picture = true;
+        else if (i + 1 < f.commands.size() && f.commands[i + 1].type == gx::Command::Type::Clear) picture = false;
+      }
+      to_picture_[i] = picture;
+    }
+  }
   auto xfb = textures_.end();
   for (int pass = 0; pass < passes; ++pass) {
     eye_ = stereo ? (pass == 0 ? -1 : 1) : 0;
@@ -1370,6 +1387,7 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
       switch (c.type) {
         case gx::Command::Type::Draw:
           begin_efb(cmd);
+          draw_to_picture_ = to_picture_[&c - f.commands.data()];
           draw(f, f.draws[c.index]);
           break;
         case gx::Command::Type::Clear:
@@ -1382,6 +1400,7 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
           break;
       }
     }
+    draw_to_picture_ = true;
     end_pass();
     xfb = f.xfb ? textures_.find(f.xfb) : textures_.end();
     if (stereo && xfb != textures_.end() && xfb->second.texture) {

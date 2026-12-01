@@ -256,6 +256,11 @@ class Renderer {
   float immersive_vp_[2][16] = {};
   float immersive_kart_ = 2.0f;
   bool immersive_frame_ = false;  // this frame is drawn immersive
+  // Per command: whether it draws the picture (an XFB copy follows with no
+  // texture copy-and-clear between), not a texture (the kart's shadow map):
+  // only those are moved per eye. And the draw being drawn's.
+  std::vector<bool> to_picture_;
+  bool draw_to_picture_ = true;
   unsigned immersive_last_tag_ = 0;  // the last frame's, for redraw()
   // The XFB copy's rectangle in the EFB as an NDC transform (x, y scale,
   // x, y offset): the eyes' field is the picture's, not the EFB's.
