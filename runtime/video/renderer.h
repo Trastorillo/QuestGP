@@ -232,6 +232,7 @@ class Renderer {
   // none), the vertex uniform last pushed for the draws, the focus.
   StereoParams stereo_;
   float camera_back_ = 0.0f;   // this frame's camera move (game units)
+  float camera_focus_ = 0.0f;  // the focus for it, eased slowly (a passing car does not move it)
   float stereo_plane_ = 0.0f;  // this frame's convergence depth (w)
   float stereo_cap_ = 0.0f;    // and the pop-out cap
   float stereo_focus_ = 0.0f;

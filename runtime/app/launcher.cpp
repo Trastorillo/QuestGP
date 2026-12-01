@@ -1008,8 +1008,18 @@ int run(const Game& game, int argc, char** argv) {
         static OpengpXrView seen{};
         OpengpXrView now{};
         if (opengp_xr_get_view(&now)) {
-          if (menu.is_open() && std::memcmp(&vr_view, &seen, sizeof(seen)) != 0) {
-            opengp_xr_set_view(&vr_view);
+          // Only the fields the page changed (the grip may have changed others).
+          if (std::memcmp(&vr_view, &seen, sizeof(seen)) != 0) {
+            OpengpXrView merged = now;
+            if (vr_view.mode != seen.mode) merged.mode = vr_view.mode;
+            if (vr_view.effect != seen.effect) merged.effect = vr_view.effect;
+            if (vr_view.depth != seen.depth) merged.depth = vr_view.depth;
+            if (vr_view.world_scale != seen.world_scale) merged.world_scale = vr_view.world_scale;
+            if (vr_view.camera != seen.camera) merged.camera = vr_view.camera;
+            if (vr_view.screen_width != seen.screen_width) merged.screen_width = vr_view.screen_width;
+            if (vr_view.screen_distance != seen.screen_distance) merged.screen_distance = vr_view.screen_distance;
+            if (vr_view.refresh != seen.refresh) merged.refresh = vr_view.refresh;
+            opengp_xr_set_view(&merged);
             opengp_xr_get_view(&now);
           }
           vr_view = seen = now;

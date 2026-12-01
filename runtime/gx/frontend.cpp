@@ -1000,8 +1000,26 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   // view z - 1, so the GX clip position changes by -proj[1], -proj[3],
   // -proj[4] and w by 1; through the viewport mapping (Viewport::apply), the
   // host clip position by `back`.
-  float back[4] = {0, 0, 0, 0};
+  // A flat full-screen layer in perspective (rain, a fade, a widened
+  // overlay: one depth, the whole EFB) stays where it is.
+  bool screen_layer = false;
   if (xf_.perspective()) {
+    float w0 = f.vertices[base].pos[3], w_min = w0, w_max = w0, x_min = 1e9f, x_max = -1e9f, y_min = 1e9f, y_max = -1e9f;
+    for (u32 i = base; i < base + count; ++i) {
+      const float* q = f.vertices[i].pos;
+      w_min = std::min(w_min, q[3]);
+      w_max = std::max(w_max, q[3]);
+      if (q[3] > 0.0f) {
+        x_min = std::min(x_min, q[0] / q[3]);
+        x_max = std::max(x_max, q[0] / q[3]);
+        y_min = std::min(y_min, q[1] / q[3]);
+        y_max = std::max(y_max, q[1] / q[3]);
+      }
+    }
+    screen_layer = w_max - w_min <= 1e-4f * std::max(1.0f, std::fabs(w_max)) && x_max - x_min > 1.6f && y_max - y_min > 1.6f;
+  }
+  float back[4] = {0, 0, 0, 0};
+  if (xf_.perspective() && !screen_layer) {
     const float* p = xf_.projection();
     back[0] = (-p[1] * vp.wd + vp.x0) * (2.0f / vp.efb_width) - 1.0f;
     back[1] = 1.0f - (-p[3] * vp.ht + vp.y0) * (2.0f / kEfbHeight);

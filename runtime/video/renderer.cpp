@@ -1298,9 +1298,13 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   // so that the kart comes out to the world scale's distance (its disparity:
   // s (1 - f / w) = -kart_disparity at w = the kart), then pushed back by
   // `depth`; the pop-out cap lets the kart come that far.
-  camera_back_ = camera && stereo_focus_ > 0.0f ? (stereo_.camera - 1.0f) * stereo_focus_ : 0.0f;
+  if (stereo_focus_ > 0.0f) {
+    camera_focus_ = camera_focus_ <= 0.0f ? stereo_focus_
+                                          : std::exp(std::log(camera_focus_) * 0.98f + std::log(stereo_focus_) * 0.02f);
+  }
+  camera_back_ = camera && camera_focus_ > 0.0f ? (stereo_.camera - 1.0f) * camera_focus_ : 0.0f;
   if (stereo && stereo_focus_ > 0.0f && stereo_.strength > 0.0f) {
-    const float kart = stereo_focus_ + camera_back_;
+    const float kart = stereo_focus_ + camera_back_;  // the kart, the camera moved back
     const float pop = stereo_.kart_disparity / stereo_.strength;
     stereo_plane_ = kart * (1.0f + pop) / std::max(stereo_.depth, 0.1f);
     stereo_cap_ = std::max(stereo_.popout, pop * 1.2f);

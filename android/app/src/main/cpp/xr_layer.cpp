@@ -81,6 +81,7 @@ struct Config {
   float world_scale = 1.0f;
   float stereo_depth = 1.2f;
   float camera_distance = 1.0f;
+  int mode = -1;  // xr.ini mode (0 flat, 1 3D, 2 immersive); -1: from `stereo`
   bool enabled = true;
 };
 
@@ -111,6 +112,7 @@ Config read_config(const std::string& path) {
     else if (key == "stereo_popout") c.stereo_popout = std::clamp(v, 0.0f, 1.0f);
     else if (key == "world_scale" && v > 0) c.world_scale = std::clamp(v, 0.25f, 1.0f);
     else if (key == "camera_distance" && v > 0) c.camera_distance = std::clamp(v, 1.0f, 3.0f);
+    else if (key == "mode") c.mode = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
   return c;
@@ -151,13 +153,18 @@ void view_changed_locked() {
 }
 
 // Sets one key of xr.ini (its line replaced, or added).
-void save_xr_value(const std::string& key, const std::string& value) {
+void save_xr_values(const std::vector<std::pair<std::string, std::string>>& values);
+void save_xr_value(const std::string& key, const std::string& value) { save_xr_values({{key, value}}); }
+
+// Sets keys of xr.ini (their lines replaced, or added), in one write.
+void save_xr_values(const std::vector<std::pair<std::string, std::string>>& values) {
   std::vector<std::string> lines;
   {
     std::ifstream in(g_xr_ini);
     std::string line;
     while (std::getline(in, line)) lines.push_back(line);
   }
+  for (const auto& [key, value] : values) {
   bool found = false;
   for (std::string& line : lines) {
     const auto eq = line.find('=');
@@ -171,6 +178,7 @@ void save_xr_value(const std::string& key, const std::string& value) {
     }
   }
   if (!found) lines.push_back(key + " = " + value);
+  }
   std::ofstream out(g_xr_ini, std::ios::trunc);
   for (const std::string& line : lines) out << line << '\n';
   if (!out) XRLOG("could not write %s", g_xr_ini.c_str());
@@ -466,11 +474,13 @@ void apply_refresh(float wanted) {
 // Saves the view settings to xr.ini.
 void save_view(const OpengpXrView& v) {
   char value[32];
+  std::vector<std::pair<std::string, std::string>> values;
   auto put = [&](const char* key, float x, const char* fmt) {
     std::snprintf(value, sizeof(value), fmt, x);
-    save_xr_value(key, value);
+    values.emplace_back(key, value);
   };
   put("stereo", static_cast<float>(v.mode != 0), "%.0f");
+  put("mode", static_cast<float>(v.mode), "%.0f");
   put("stereo_strength", v.effect, "%.4f");
   put("stereo_depth", v.depth, "%.2f");
   put("world_scale", v.world_scale, "%.2f");
@@ -478,6 +488,7 @@ void save_view(const OpengpXrView& v) {
   put("screen_width", v.screen_width, "%.2f");
   put("screen_distance", v.screen_distance, "%.2f");
   put("refresh", v.refresh, "%.0f");
+  save_xr_values(values);
   XRLOG("view saved: 3D %d, effect %.4f, depth %.2f, world scale %.2f, camera %.2f, screen %.2f m at %.2f m, %.0f Hz",
         v.mode, v.effect, v.depth, v.world_scale, v.camera, v.screen_width, v.screen_distance, v.refresh);
 }
@@ -490,6 +501,8 @@ void session_started() {
     g_xr.perf_level(g_xr.session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
   }
 }
+
+void view_housekeeping(bool flush = false);
 
 void poll_events() {
   XrEventDataBuffer e{XR_TYPE_EVENT_DATA_BUFFER};
@@ -507,6 +520,7 @@ void poll_events() {
             session_started();
           }
         } else if (s.state == XR_SESSION_STATE_STOPPING) {
+          view_housekeeping(true);  // what changed is kept
           xrEndSession(g_xr.session);
           g_xr.running = false;
         } else if (s.state == XR_SESSION_STATE_EXITING || s.state == XR_SESSION_STATE_LOSS_PENDING) {
@@ -799,20 +813,20 @@ void upload_picture() {
   }
 }
 
-void view_housekeeping() {
+void view_housekeeping(bool flush) {
   OpengpXrView save{};
   bool do_save = false;
   float refresh = 0.0f;
   {
     std::lock_guard lock(g_view_mutex);
     refresh = g_view.refresh;
-    if (g_view_dirty && std::chrono::steady_clock::now() - g_view_changed > std::chrono::seconds(1)) {
+    if (g_view_dirty && (flush || std::chrono::steady_clock::now() - g_view_changed > std::chrono::seconds(1))) {
       g_view_dirty = false;
       save = g_view;
       do_save = true;
     }
   }
-  if (refresh != g_refresh_applied) apply_refresh(refresh);
+  if (!flush && refresh != g_refresh_applied) apply_refresh(refresh);
   if (do_save) save_view(save);
 }
 
@@ -907,6 +921,7 @@ void run() {
     }
   }
   XRLOG("session ended: the app quits");
+  view_housekeeping(true);
   game_select_abort();
   if (g_vm) g_vm->DetachCurrentThread();
   SDL_Event quit{};
@@ -939,7 +954,7 @@ extern "C" bool opengp_xr_start(void) {
   {
     std::lock_guard lock(g_view_mutex);
     const Config& c = g_xr.config;
-    g_view.mode = c.stereo ? 1 : 0;
+    g_view.mode = c.mode >= 0 ? c.mode : c.stereo ? 1 : 0;
     g_view.effect = c.stereo_strength;
     g_view.depth = c.stereo_depth;
     g_view.world_scale = c.world_scale;
@@ -977,6 +992,7 @@ extern "C" void opengp_xr_set_view(const OpengpXrView* v) {
   n.screen_width = std::clamp(n.screen_width, 0.5f, 30.0f);
   n.screen_distance = std::clamp(n.screen_distance, 0.5f, 50.0f);
   n.popout = g_view.popout;
+  n.kart_disparity = 0.0f;  // derived (opengp_xr_get_view)
   if (std::memcmp(&n, &g_view, sizeof(n)) == 0) return;
   g_view = n;
   view_changed_locked();
