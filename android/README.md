@@ -35,7 +35,7 @@ libraries are used: the compiler is the NDK's clang-cl).
 
 ```powershell
 adb install -r android\app\build\outputs\apk\debug\app-debug.apk
-adb shell mkdir -p /sdcard/Android/data/io.github.opengp.quest/files/ISO
+# Start the app once first: it must create its own folder (one made by adb it cannot read).
 adb push "Mario Kart Arcade GP 2 (USA).iso" /sdcard/Android/data/io.github.opengp.quest/files/ISO/
 ```
 
