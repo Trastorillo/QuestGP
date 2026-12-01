@@ -175,6 +175,8 @@ int main(int argc, char* argv[]) {
   }
   // Settings that only make sense here.
   if (std::getenv("OPENGP_LAUNCHER") == nullptr) setenv("OPENGP_NO_CRASH_DIALOG", "1", 1);
+  // A GX frame dump on demand: create user/gxdump (adb) while playing.
+  setenv("OPENGP_GX_DUMP_FILE", (g_home + "/user/gxdump").c_str(), 1);
 
   if (opengp_xr_start()) std::fprintf(stderr, "[android] headset layer started\n");
   else std::fprintf(stderr, "[android] no headset: playing in the window\n");

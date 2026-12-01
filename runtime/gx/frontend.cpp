@@ -237,6 +237,18 @@ Frame& Frontend::frame() {
     // re-checked against memory at least once per frame.
     state_dirty_ = true;
     textures_dirty_ = true;
+    // OPENGP_GX_DUMP_FILE: the frame after that file appears is dumped (and
+    // the file removed), for a device without a console (the headset).
+    static bool dump_fired = false;  // once a run (the file may not be ours to remove)
+    if (const char* trigger = std::getenv("OPENGP_GX_DUMP_FILE"); trigger && !dump_fired && frames_ % 30 == 0) {
+      if (std::FILE* t = std::fopen(trigger, "rb")) {
+        std::fclose(t);
+        std::remove(trigger);
+        dump_fired = true;
+        dump_frame_ = frames_ + 1;
+        std::fprintf(stderr, "[gx] dumping frame %llu\n", static_cast<unsigned long long>(dump_frame_));
+      }
+    }
     dumping_ = frames_ == dump_frame_;
     run_.active = false;
     dumped_state_ = ~0u;
