@@ -670,10 +670,10 @@ void Menu::page_vr(MenuModel& m) {
 
   // The game's internal resolution (the Video page's, the same setting).
   static const std::vector<std::string> kScales = {"Auto (2\xC3\x97)", "1\xC3\x97", "2\xC3\x97", "3\xC3\x97", "4\xC3\x97"};
-  int scale = static_cast<int>(std::min<u32>(m.settings->internal_resolution, 4));
+  int resolution = static_cast<int>(std::min<u32>(m.settings->internal_resolution, 4));
   if (w::row_choice({"Resoluci\xC3\xB3n", "La nitidez del juego: veces 640\xC3\x97" "528. M\xC3\xA1s gasta m\xC3\xA1s GPU (en 3D e inmersivo se dibuja dos veces)."},
-                    &scale, kScales))
-    m.settings->internal_resolution = static_cast<u32>(scale);
+                    &resolution, kScales))
+    m.settings->internal_resolution = static_cast<u32>(resolution);
 
   w::section("C\xC3\xA1mara y mundo");
   w::row_slider({"Distancia de la c\xC3\xA1mara", "La c\xC3\xA1mara del juego m\xC3\xA1s lejos del kart: el kart m\xC3\xA1s peque\xC3\xB1o y m\xC3\xA1s pista a la vista."},
