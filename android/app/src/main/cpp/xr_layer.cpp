@@ -125,6 +125,52 @@ std::vector<unsigned char> g_write, g_ready, g_upload;  // rows from the bottom 
 bool g_ready_new = false;
 bool g_ready_stereo = false, g_upload_stereo = false;  // which hold both eyes
 bool g_ready_menu = false, g_upload_menu = false;      // and the menu's panel
+unsigned g_ready_tag = 0, g_upload_tag = 0;            // and the immersive picture's eyes
+
+// The immersive mode's eyes: the poses and fields each frame was drawn for,
+// by tag (the latest few), so that the picture is shown with its own.
+struct EyePair {
+  unsigned tag = 0;
+  XrPosef pose[2];
+  XrFovf fov[2];
+};
+std::mutex g_eyes_mutex;
+EyePair g_eye_ring[16];
+unsigned g_eye_tag = 0;
+OpengpXrEyes g_eyes_latest{};
+
+// Projection (+y up, depth 0..1) times the inverse of the eye's pose.
+void eye_view_proj(const XrPosef& pose, const XrFovf& fov, float* out) {
+  const float l = std::tan(fov.angleLeft), r = std::tan(fov.angleRight);
+  const float u = std::tan(fov.angleUp), d = std::tan(fov.angleDown);
+  const float n = 0.05f, f = 1000.0f;
+  float P[16] = {};
+  P[0] = 2.0f / (r - l);
+  P[5] = 2.0f / (u - d);
+  P[8] = (r + l) / (r - l);
+  P[9] = (u + d) / (u - d);
+  P[10] = -f / (f - n);
+  P[11] = -1.0f;
+  P[14] = -f * n / (f - n);
+  // The view: the pose's rotation transposed, then its position.
+  const float x = pose.orientation.x, y = pose.orientation.y, z = pose.orientation.z, w = pose.orientation.w;
+  const float R[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
+                      2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+                      2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
+  // R is column-major (columns: the pose's axes); the view rotation is its transpose.
+  float V[16] = {};
+  for (int c = 0; c < 3; ++c)
+    for (int r2 = 0; r2 < 3; ++r2) V[c * 4 + r2] = R[r2 * 3 + c];
+  const float px = pose.position.x, py = pose.position.y, pz = pose.position.z;
+  for (int r2 = 0; r2 < 3; ++r2) V[12 + r2] = -(V[0 + r2] * px + V[4 + r2] * py + V[8 + r2] * pz);
+  V[15] = 1.0f;
+  for (int c = 0; c < 4; ++c)
+    for (int r2 = 0; r2 < 4; ++r2) {
+      float acc = 0.0f;
+      for (int k = 0; k < 4; ++k) acc += P[k * 4 + r2] * V[c * 4 + k];
+      out[c * 4 + r2] = acc;
+    }
+}
 // The view settings (app/xr_view.h): the menu's VR page and the grip
 // shortcuts change them, the launcher reads them every frame, the layer's
 // thread uses the screen's and saves them (xr.ini) a second after a change.
@@ -207,6 +253,7 @@ struct Xr {
   bool image_released = false;  // the swapchain has a picture to show
   bool shown_stereo = false;    // and it holds both eyes
   bool shown_menu = false;      // and the menu's panel
+  unsigned shown_tag = 0;       // an immersive picture's eyes
   XrSessionState state = XR_SESSION_STATE_UNKNOWN;
   bool running = false, exiting = false;
 
@@ -784,6 +831,7 @@ void upload_picture() {
     std::swap(g_ready, g_upload);
     std::swap(g_ready_stereo, g_upload_stereo);
     std::swap(g_ready_menu, g_upload_menu);
+    std::swap(g_ready_tag, g_upload_tag);
     g_ready_new = false;
   }
   uint32_t index = 0;
@@ -812,6 +860,7 @@ void upload_picture() {
     g_xr.image_released = true;
     g_xr.shown_stereo = g_upload_stereo;
     g_xr.shown_menu = g_upload_menu;
+    g_xr.shown_tag = g_upload_tag;
     g_uploads.fetch_add(1);
   }
 }
@@ -833,6 +882,38 @@ void view_housekeeping(bool flush) {
   if (do_save) save_view(save);
 }
 
+// The eyes for the next game frame (the immersive mode): located now, kept
+// by tag; their field narrowed vertically to the picture's 4:3.
+void locate_eyes(XrTime time) {
+  XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
+  li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
+  li.displayTime = time;
+  li.space = g_xr.local;
+  XrViewState vs{XR_TYPE_VIEW_STATE};
+  XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+  uint32_t n = 0;
+  if (!XR_SUCCEEDED(xrLocateViews(g_xr.session, &li, &vs, 2, &n, views)) || n != 2 ||
+      !(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
+    return;
+  EyePair pair;
+  OpengpXrEyes eyes{};
+  std::lock_guard lock(g_eyes_mutex);
+  pair.tag = eyes.tag = ++g_eye_tag == 0 ? ++g_eye_tag : g_eye_tag;
+  for (int e = 0; e < 2; ++e) {
+    XrFovf fov = views[e].fov;
+    const float l = std::tan(fov.angleLeft), r = std::tan(fov.angleRight);
+    const float u = std::tan(fov.angleUp), d = std::tan(fov.angleDown);
+    const float span = (r - l) * kHeight / kWidth, mid = (u + d) * 0.5f;
+    fov.angleUp = std::atan(mid + span * 0.5f);
+    fov.angleDown = std::atan(mid - span * 0.5f);
+    pair.pose[e] = views[e].pose;
+    pair.fov[e] = fov;
+    eye_view_proj(views[e].pose, fov, eyes.view_proj[e]);
+  }
+  g_eye_ring[pair.tag % 16] = pair;
+  g_eyes_latest = eyes;
+}
+
 void frame() {
   view_housekeeping();
   XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
@@ -842,6 +923,7 @@ void frame() {
   if (!XR_SUCCEEDED(xrBeginFrame(g_xr.session, &bi))) return;
 
   update_pad(fs.predictedDisplayTime);
+  locate_eyes(fs.predictedDisplayTime);
   {
     const auto t0 = std::chrono::steady_clock::now();
     upload_picture();
@@ -853,11 +935,36 @@ void frame() {
   // One quad for both eyes, or one per eye (the 3D screen: each its half).
   XrCompositionLayerQuad quads[3] = {
       {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
-  const XrCompositionLayerBaseHeader* layers[3];
+  const XrCompositionLayerBaseHeader* layers[4];
   uint32_t layer_count = 0;
+  // The immersive mode: the picture with the eyes it was drawn for.
+  XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+  XrCompositionLayerProjectionView pviews[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                                {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+  bool immersive = false;
+  if (g_xr.shown_tag) {
+    std::lock_guard lock(g_eyes_mutex);
+    const EyePair& pair = g_eye_ring[g_xr.shown_tag % 16];
+    if (pair.tag == g_xr.shown_tag) {
+      immersive = true;
+      for (int e = 0; e < 2; ++e) {
+        pviews[e].pose = pair.pose[e];
+        pviews[e].fov = pair.fov[e];
+        pviews[e].subImage.swapchain = g_xr.swapchain;
+        pviews[e].subImage.imageRect = {{static_cast<int32_t>(e * kWidth), 0},
+                                        {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
+      }
+      projection.space = g_xr.local;
+      projection.viewCount = 2;
+      projection.views = pviews;
+    }
+  }
+  if (fs.shouldRender && g_xr.image_released && immersive) {
+    layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
+  }
   if (fs.shouldRender && g_xr.image_released) {
     const int count = g_xr.shown_stereo ? 2 : 1;
-    for (int e = 0; e < count; ++e) {
+    for (int e = 0; e < (immersive ? 0 : count); ++e) {
       XrCompositionLayerQuad& quad = quads[e];
       quad.space = g_xr.local;
       quad.eyeVisibility = count == 1 ? XR_EYE_VISIBILITY_BOTH : e == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
@@ -976,6 +1083,14 @@ extern "C" bool opengp_xr_start(void) {
 }
 
 // app/xr_view.h
+extern "C" bool opengp_xr_eyes(OpengpXrEyes* out) {
+  if (!g_active) return false;
+  std::lock_guard lock(g_eyes_mutex);
+  if (!g_eyes_latest.tag) return false;
+  *out = g_eyes_latest;
+  return true;
+}
+
 extern "C" bool opengp_xr_get_view(OpengpXrView* out) {
   if (!g_active) return false;
   std::lock_guard lock(g_view_mutex);
@@ -1024,7 +1139,8 @@ extern "C" bool opengp_xr_active(unsigned* width, unsigned* height) {
 // The renderer's sink (video::Renderer::set_xr_output), on the render thread:
 // rows from the top, turned over for GL (row 0 at the bottom).
 // Stereo: both eyes side by side (width = 2 x the eye's).
-extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu) {
+extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu,
+                                unsigned tag) {
   const auto t0 = std::chrono::steady_clock::now();
   if (width != ((stereo ? 2 : 1) + (menu ? 1 : 0)) * kWidth || height != kHeight) return;
   const std::size_t row = std::size_t{width} * 4;
@@ -1035,6 +1151,7 @@ extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsig
     std::swap(g_write, g_ready);
     g_ready_stereo = stereo;
     g_ready_menu = menu;
+    g_ready_tag = tag;
     g_ready_new = true;
   }
   g_frames_in.fetch_add(1);

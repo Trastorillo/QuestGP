@@ -118,6 +118,10 @@ struct DrawCmd {
   // Perspective draws: how the host clip position moves when the camera
   // moves back one unit along its view (the headset's camera distance).
   float camera_back[4] = {};
+  // Perspective draws: the game camera's view space from the host clip
+  // position: x = [0] * clip.x + [1] * w, y = [2] * clip.y + [3] * w,
+  // z = -w (the headset's immersive mode).
+  float unproject[4] = {};
   bool operator==(const DrawCmd&) const = default;
 };
 

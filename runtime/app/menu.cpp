@@ -657,9 +657,9 @@ void Menu::page_video(MenuModel& m) {
 
 void Menu::page_vr(MenuModel& m) {
   OpengpXrView& v = *m.vr;
-  static const std::vector<std::string> kModes = {"Pantalla plana", "Pantalla 3D", "Inmersivo (pronto)"};
+  static const std::vector<std::string> kModes = {"Pantalla plana", "Pantalla 3D", "Inmersivo (experimental)"};
   int mode = std::clamp(v.mode, 0, 2);
-  if (w::row_choice({"Modo", "Inmersivo todav\xC3\xAD" "a no est\xC3\xA1: se ve como la pantalla 3D."}, &mode, kModes)) v.mode = mode;
+  if (w::row_choice({"Modo", "Inmersivo: dentro de la carrera, sin pantalla (experimental: sin HUD; puede marear)."}, &mode, kModes)) v.mode = mode;
   take_focus();
 
   w::section("C\xC3\xA1mara y mundo");

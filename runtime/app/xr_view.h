@@ -23,8 +23,17 @@ struct OpengpXrView {
   float kart_disparity;   // the world scale as the kart's crossed disparity (host NDC)
 };
 
+// The immersive mode (mode 2): the eyes the next frame is drawn for.
+struct OpengpXrEyes {
+  unsigned tag;           // names this pair of poses (the picture is shown with them)
+  float view_proj[2][16]; // per eye: projection x view, the LOCAL space (metres) to clip
+                          // (column-major; +y up; depth 0..1)
+};
+
 // False without the headset layer.
 bool opengp_xr_get_view(OpengpXrView* out);
+// The latest eyes (false until the session runs).
+bool opengp_xr_eyes(OpengpXrEyes* out);
 // Applies (the screen and the refresh rate at once) and saves to xr.ini soon.
 void opengp_xr_set_view(const OpengpXrView* view);
 }

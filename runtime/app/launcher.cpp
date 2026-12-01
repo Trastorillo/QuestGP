@@ -61,7 +61,8 @@
 #ifdef __ANDROID__
 // android/app/src/main/cpp/xr_layer.cpp
 extern "C" bool opengp_xr_active(unsigned* width, unsigned* height);
-extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu);
+extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu,
+                                unsigned tag);
 
 extern "C" void opengp_xr_set_menu(bool open);
 #endif
@@ -1031,6 +1032,10 @@ int run(const Game& game, int argc, char** argv) {
           p.kart_disparity = now.kart_disparity;
           p.camera = now.camera;
           renderer.set_stereo(p);
+          // Immersive: the latest eyes; the kart 1.6 m away at world scale 1.
+          OpengpXrEyes eyes{};
+          const bool immersive = now.mode == 2 && opengp_xr_eyes(&eyes);
+          renderer.set_immersive(immersive, eyes.tag, immersive ? eyes.view_proj : nullptr, 1.6f * now.world_scale);
         }
       }
 #endif

@@ -756,6 +756,7 @@ void Renderer::end_pass() {
 }
 
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
+  if (immersive_frame_ && eye_ != 0 && !d.perspective) return;  // the 2D: not in the room
   const gx::DrawState& s = f.states[d.state];
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
   if (specialise_ && !msl_ && d.state < spec_memo_.size()) {
@@ -792,9 +793,10 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
 }
 
 void Renderer::push_stereo(const gx::DrawCmd& d) {
-  const bool on = eye_ != 0 && d.perspective && stereo_plane_ > 0.0f;
+  const bool immersive = immersive_frame_ && eye_ != 0 && d.perspective;
+  const bool on = !immersive && eye_ != 0 && d.perspective && stereo_plane_ > 0.0f;
   const bool camera = d.perspective && camera_back_ != 0.0f;
-  const float u[8] = {on ? 0.5f * static_cast<float>(eye_) * stereo_.strength : 0.0f,
+  float u[32] = {on ? 0.5f * static_cast<float>(eye_) * stereo_.strength : 0.0f,
                       on ? stereo_plane_ : 0.0f,
                       on ? 1.0f : 0.0f,
                       on ? stereo_cap_ : 0.0f,
@@ -802,6 +804,13 @@ void Renderer::push_stereo(const gx::DrawCmd& d) {
                       camera ? d.camera_back[1] * camera_back_ : 0.0f,
                       camera ? d.camera_back[2] * camera_back_ : 0.0f,
                       camera ? d.camera_back[3] * camera_back_ : 0.0f};
+  if (immersive) {
+    const float kart = camera_focus_ + camera_back_;
+    u[8] = 1.0f;
+    u[9] = kart > 0.0f ? immersive_kart_ / kart : 0.01f;
+    std::memcpy(&u[12], d.unproject, sizeof(d.unproject));
+    std::memcpy(&u[16], immersive_vp_[eye_ > 0 ? 1 : 0], sizeof(float) * 16);
+  }
   if (stereo_pushed_ && std::memcmp(u, pushed_stereo_, sizeof(u)) == 0) return;
   SDL_PushGPUVertexUniformData(cmd_, 0, u, sizeof(u));
   std::memcpy(pushed_stereo_, u, sizeof(u));
@@ -929,10 +938,12 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
   target.store_op = SDL_GPU_STOREOP_STORE;
   SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
   if (xfb) {
-    // Letterbox to the XFB's aspect ratio.
+    // Letterbox to the XFB's aspect ratio (immersive: the eye's whole field).
     float w = static_cast<float>(sw), h = static_cast<float>(sh);
-    if (w > h * aspect) w = h * aspect;
-    else h = w / aspect;
+    if (!(immersive_frame_ && eye != 0)) {
+      if (w > h * aspect) w = h * aspect;
+      else h = w / aspect;
+    }
     SDL_GPUViewport vp{(static_cast<float>(sw) - w) / 2, (static_cast<float>(sh) - h) / 2, w, h, 0, 1};
     SDL_SetGPUViewport(pass, &vp);
     SDL_BindGPUGraphicsPipeline(pass, present_pipeline_);
@@ -963,6 +974,7 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
       stereo_pushed_ = false;
     }
     xr_stereo_frame_ = eye != 0;
+    xr_tag_frame_ = immersive_frame_ && eye != 0 ? immersive_tag_ : 0;
     xr_download(cmd);
   }
 }
@@ -992,6 +1004,7 @@ void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
   SDL_EndGPUCopyPass(copy);
   slot.stereo = xr_stereo_frame_;
   slot.menu = xr_menu_frame_;
+  slot.tag = xr_tag_frame_;
   slot.serial = ++xr_serial_;
   xr_recorded_ = xr_next_;
   xr_next_ = (xr_next_ + 1) % kXrSlots;
@@ -1017,7 +1030,7 @@ void Renderer::xr_deliver(bool wait_all) {
   if (!newest) return;
   if (const void* p = SDL_MapGPUTransferBuffer(device_, newest->transfer, false)) {
     const u32 panels = (newest->stereo ? 2 : 1) + (newest->menu ? 1 : 0);
-    xr_sink_(static_cast<const u8*>(p), panels * xr_width_, xr_height_, newest->stereo, newest->menu);
+    xr_sink_(static_cast<const u8*>(p), panels * xr_width_, xr_height_, newest->stereo, newest->menu, newest->tag);
     SDL_UnmapGPUTransferBuffer(device_, newest->transfer);
   }
 }
@@ -1049,6 +1062,7 @@ void Renderer::keep_left_xfb(SDL_GPUCommandBuffer* cmd, const Texture& xfb) {
 
 u64 Renderer::redraw(u64 at_ns) {
   if (!window_ && !xr_sink_) return 0;
+  immersive_frame_ = false;
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
   if (!cmd) return 0;
   const auto xfb = last_xfb_ ? textures_.find(last_xfb_) : textures_.end();
@@ -1290,9 +1304,10 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   // eyes: drawn once, as the flat screen.
   bool any_perspective = false;
   for (const gx::DrawCmd& d : f.draws) any_perspective |= d.perspective;
-  const bool stereo = xr_sink_ && stereo_.on && present_xfb && f.xfb && any_perspective;
+  immersive_frame_ = xr_sink_ && immersive_on_ && immersive_tag_ && present_xfb && f.xfb && any_perspective;
+  const bool stereo = xr_sink_ && (stereo_.on || immersive_frame_) && present_xfb && f.xfb && any_perspective;
   const bool camera = xr_sink_ && stereo_.camera != 1.0f && any_perspective;
-  if (stereo || camera) choose_focus(f);
+  if (stereo || camera || immersive_frame_) choose_focus(f);
   // The camera moved back so that what it looks at (the focus: the kart) is
   // `camera` times as far; the screen's plane where the kart then is, moved
   // so that the kart comes out to the world scale's distance (its disparity:

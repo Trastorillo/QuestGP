@@ -26,7 +26,18 @@ layout(location = 10) in vec3 in_tex7;
 // camera: the draw's host clip change for the camera one unit further back
 // (gx::DrawCmd::camera_back) times the units (the headset's camera
 // distance), added first.
-layout(set = 1, binding = 0, std140) uniform Stereo { vec4 stereo; vec4 camera; };
+// immersive (the headset's immersive mode, perspective draws): x 1 on, y
+// metres per game unit; unproject: the draw's view space from its clip
+// position (gx::DrawCmd::unproject); view_proj: the eye's projection x view
+// (the LOCAL space, metres). The game camera's view space becomes the room's,
+// the game camera where the player's head started.
+layout(set = 1, binding = 0, std140) uniform Stereo {
+  vec4 stereo;
+  vec4 camera;
+  vec4 immersive;
+  vec4 unproject;
+  mat4 view_proj;
+};
 
 layout(location = 0) out vec4 v_color0;
 layout(location = 1) out vec4 v_color1;
@@ -34,7 +45,12 @@ layout(location = 2) out vec3 v_tex[8];
 
 void main() {
   vec4 pos = in_pos + camera;
-  if (stereo.z != 0.0) pos.x += stereo.x * max(pos.w - stereo.y, -stereo.w * pos.w);
+  if (immersive.x != 0.0) {
+    vec3 v = vec3(unproject.x * pos.x + unproject.y * pos.w, unproject.z * pos.y + unproject.w * pos.w, -pos.w);
+    pos = view_proj * vec4(v * immersive.y, 1.0);
+  } else if (stereo.z != 0.0) {
+    pos.x += stereo.x * max(pos.w - stereo.y, -stereo.w * pos.w);
+  }
   gl_Position = pos;
   v_color0 = in_color0;
   v_color1 = in_color1;

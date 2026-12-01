@@ -120,7 +120,8 @@ class Renderer {
   // Each picture holds panels side by side, each `width` / their count
   // wide: the game (both eyes with stereo: left, right), then the overlay
   // (the menu) on its own, premultiplied over transparency, when `menu`.
-  using XrSink = void (*)(const u8* rgba, u32 width, u32 height, bool stereo, bool menu);
+  // `tag`: an immersive picture's eyes (set_immersive), 0 otherwise.
+  using XrSink = void (*)(const u8* rgba, u32 width, u32 height, bool stereo, bool menu, unsigned tag);
   void set_xr_output(XrSink sink, u32 width, u32 height) {
     xr_sink_ = sink;
     xr_width_ = width;
@@ -152,6 +153,17 @@ class Renderer {
     float camera = 1.0f;     // the game camera's distance to what it looks at, times this
   };
   void set_stereo(const StereoParams& p) { stereo_ = p; }
+  // The immersive mode (Meta Quest, experimental): frames with perspective
+  // draws are drawn once per eye from the player's eyes (`view_proj`, the
+  // room in metres), the game camera's view space scaled so that the kart
+  // is `kart_metres` away; the 2D (orthographic) draws are left out. The
+  // picture carries `tag` (the eyes' poses) to the sink.
+  void set_immersive(bool on, unsigned tag, const float (*view_proj)[16], float kart_metres) {
+    immersive_on_ = on;
+    immersive_tag_ = tag;
+    if (view_proj) std::memcpy(immersive_vp_, view_proj, sizeof(immersive_vp_));
+    immersive_kart_ = kart_metres;
+  }
   // The depth the 3D screen converges at (perspective w, chosen per frame).
   float stereo_focus() const { return stereo_focus_; }
   // Drawn over every presented frame (nullptr: nothing).
@@ -237,7 +249,13 @@ class Renderer {
   float stereo_cap_ = 0.0f;    // and the pop-out cap
   float stereo_focus_ = 0.0f;
   int eye_ = 0;
-  float pushed_stereo_[8] = {};
+  float pushed_stereo_[32] = {};
+  bool immersive_on_ = false;
+  unsigned immersive_tag_ = 0;
+  float immersive_vp_[2][16] = {};
+  float immersive_kart_ = 2.0f;
+  bool immersive_frame_ = false;  // this frame is drawn immersive
+  unsigned xr_tag_frame_ = 0;     // the picture being recorded's tag
   bool stereo_pushed_ = false;
   void push_stereo(const gx::DrawCmd& d);
   void choose_focus(const gx::Frame& f);
@@ -277,6 +295,7 @@ class Renderer {
     u64 serial = 0;
     bool stereo = false;
     bool menu = false;
+    unsigned tag = 0;
   };
   static constexpr int kXrSlots = 3;
   XrSlot xr_slots_[kXrSlots];
