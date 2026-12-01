@@ -307,14 +307,14 @@ class Renderer {
     bool menu = false;
     unsigned tag = 0;
   };
-  static constexpr int kXrSlots = 3;
+  static constexpr int kXrSlots = 4;
   XrSlot xr_slots_[kXrSlots];
   int xr_next_ = 0, xr_recorded_ = -1;
   u64 xr_serial_ = 0;
   // Without a window's swapchain nothing holds the CPU back: the last
   // frames' fences, waited for to keep at most this many in flight.
   std::deque<std::shared_ptr<SDL_GPUFence>> xr_in_flight_;
-  static constexpr std::size_t kXrFramesInFlight = 2;
+  static constexpr std::size_t kXrFramesInFlight = 3;
   void xr_download(SDL_GPUCommandBuffer* cmd);
   void xr_fenced(std::shared_ptr<SDL_GPUFence> fence);
   void xr_deliver(bool wait_all);
