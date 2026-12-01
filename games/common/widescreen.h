@@ -56,7 +56,7 @@ inline void widen_frustum(ppc::Context& ctx) {
 // frustum's inside (found with a point straight ahead), the near value back.
 inline void loosen_frustum(gekko::u32 frustum, gekko::u8* base) {
   const float margin = gx::Frontend::g_cull_margin.load(std::memory_order_relaxed);
-  if (!frustum || margin <= 0.0f || gx::Frontend::g_cull_widen.load(std::memory_order_relaxed) == 0) return;
+  if (!frustum || margin <= 0.0f) return;
   auto rd = [&](gekko::u32 a) {
     const gekko::u8* p = base + a;
     const gekko::u32 v = (gekko::u32{p[0]} << 24) | (gekko::u32{p[1]} << 16) | (gekko::u32{p[2]} << 8) | p[3];

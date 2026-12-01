@@ -1344,10 +1344,14 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     }
   }
   immersive_last_tag_ = immersive_frame_ ? immersive_tag_ : 0;
-  // The games' culling keeps what is within twice the kart's distance of the
-  // camera, whatever the side (gx::Frontend::g_cull_margin).
-  gx::Frontend::g_cull_margin.store(immersive_frame_ && camera_focus_ > 0.0f ? 2.0f * (camera_focus_ + camera_back_) : 0.0f,
-                                    std::memory_order_relaxed);
+  // The games' culling keeps what is near the camera whatever the side
+  // (gx::Frontend::g_cull_margin): immersive, within twice the kart's
+  // distance; with the camera moved back (any mode), what lies between it
+  // and where the game's camera is.
+  float margin = 0.0f;
+  if (immersive_frame_ && camera_focus_ > 0.0f) margin = 2.0f * (camera_focus_ + camera_back_);
+  else if (camera_back_ > 0.0f) margin = 1.5f * camera_back_;
+  gx::Frontend::g_cull_margin.store(margin, std::memory_order_relaxed);
   // The camera moved back so that what it looks at (the focus: the kart) is
   // `camera` times as far; the screen's plane where the kart then is, moved
   // so that the kart comes out to the world scale's distance (its disparity:
