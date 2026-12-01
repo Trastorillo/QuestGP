@@ -122,6 +122,7 @@ std::mutex g_frame_mutex;
 std::vector<unsigned char> g_write, g_ready, g_upload;  // rows from the bottom (GL)
 bool g_ready_new = false;
 bool g_ready_stereo = false, g_upload_stereo = false;  // which hold both eyes
+bool g_ready_menu = false, g_upload_menu = false;      // and the menu's panel
 // The view settings (app/xr_view.h): the menu's VR page and the grip
 // shortcuts change them, the launcher reads them every frame, the layer's
 // thread uses the screen's and saves them (xr.ini) a second after a change.
@@ -197,6 +198,7 @@ struct Xr {
   std::vector<XrSwapchainImageOpenGLESKHR> images;
   bool image_released = false;  // the swapchain has a picture to show
   bool shown_stereo = false;    // and it holds both eyes
+  bool shown_menu = false;      // and the menu's panel
   XrSessionState state = XR_SESSION_STATE_UNKNOWN;
   bool running = false, exiting = false;
 
@@ -432,7 +434,7 @@ bool create_session() {
   sc.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
   sc.format = format;
   sc.sampleCount = 1;
-  sc.width = 2 * kWidth;  // both eyes side by side
+  sc.width = 3 * kWidth;  // both eyes and the menu side by side
   sc.height = kHeight;
   sc.faceCount = 1;
   sc.arraySize = 1;
@@ -764,6 +766,7 @@ void upload_picture() {
     if (!g_ready_new) return;
     std::swap(g_ready, g_upload);
     std::swap(g_ready_stereo, g_upload_stereo);
+    std::swap(g_ready_menu, g_upload_menu);
     g_ready_new = false;
   }
   uint32_t index = 0;
@@ -782,8 +785,8 @@ void upload_picture() {
   {
     glBindTexture(GL_TEXTURE_2D, g_xr.images[index].image);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, g_upload_stereo ? 2 * kWidth : kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE,
-                    g_upload.data());
+    const unsigned panels = (g_upload_stereo ? 2u : 1u) + (g_upload_menu ? 1u : 0u);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, panels * kWidth, kHeight, GL_RGBA, GL_UNSIGNED_BYTE, g_upload.data());
     glBindTexture(GL_TEXTURE_2D, 0);
     glFlush();
   }
@@ -791,6 +794,7 @@ void upload_picture() {
   if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) {
     g_xr.image_released = true;
     g_xr.shown_stereo = g_upload_stereo;
+    g_xr.shown_menu = g_upload_menu;
     g_uploads.fetch_add(1);
   }
 }
@@ -830,8 +834,9 @@ void frame() {
 
   const OpengpXrView view = view_copy();
   // One quad for both eyes, or one per eye (the 3D screen: each its half).
-  XrCompositionLayerQuad quads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
-  const XrCompositionLayerBaseHeader* layers[2];
+  XrCompositionLayerQuad quads[3] = {
+      {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
+  const XrCompositionLayerBaseHeader* layers[3];
   uint32_t layer_count = 0;
   if (fs.shouldRender && g_xr.image_released) {
     const int count = g_xr.shown_stereo ? 2 : 1;
@@ -845,6 +850,22 @@ void frame() {
       quad.pose.orientation.w = 1.0f;
       quad.pose.position = {0.0f, g_xr.config.screen_height, -view.screen_distance};
       quad.size = {view.screen_width, view.screen_width * kHeight / kWidth};
+      layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+    }
+    // The menu: its own panel, the same for both eyes, a little in front of
+    // the screen, blended (premultiplied).
+    if (g_xr.shown_menu) {
+      XrCompositionLayerQuad& quad = quads[2];
+      quad.space = g_xr.local;
+      quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+      quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+      quad.subImage.swapchain = g_xr.swapchain;
+      quad.subImage.imageRect = {{static_cast<int32_t>(count * kWidth), 0},
+                                 {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
+      quad.pose.orientation.w = 1.0f;
+      const float d = view.screen_distance * 0.97f;  // in front, the same angle
+      quad.pose.position = {0.0f, g_xr.config.screen_height * 0.97f, -d};
+      quad.size = {view.screen_width * 0.97f, view.screen_width * 0.97f * kHeight / kWidth};
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
   }
@@ -914,7 +935,7 @@ extern "C" bool opengp_xr_start(void) {
   eglMakeCurrent(g_xr.display, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
   if (JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv())) env->GetJavaVM(&g_vm);
   XRLOG("session created");
-  const std::size_t bytes = std::size_t{2 * kWidth} * kHeight * 4;  // room for both eyes
+  const std::size_t bytes = std::size_t{3 * kWidth} * kHeight * 4;  // room for both eyes and the menu
   {
     std::lock_guard lock(g_view_mutex);
     const Config& c = g_xr.config;
@@ -984,9 +1005,9 @@ extern "C" bool opengp_xr_active(unsigned* width, unsigned* height) {
 // The renderer's sink (video::Renderer::set_xr_output), on the render thread:
 // rows from the top, turned over for GL (row 0 at the bottom).
 // Stereo: both eyes side by side (width = 2 x the eye's).
-extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo) {
+extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu) {
   const auto t0 = std::chrono::steady_clock::now();
-  if (width != (stereo ? 2 * kWidth : kWidth) || height != kHeight) return;
+  if (width != ((stereo ? 2 : 1) + (menu ? 1 : 0)) * kWidth || height != kHeight) return;
   const std::size_t row = std::size_t{width} * 4;
   for (unsigned y = 0; y < height; ++y)
     std::memcpy(g_write.data() + (height - 1 - y) * row, rgba + std::size_t{y} * row, row);
@@ -994,6 +1015,7 @@ extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsig
     std::lock_guard lock(g_frame_mutex);
     std::swap(g_write, g_ready);
     g_ready_stereo = stereo;
+    g_ready_menu = menu;
     g_ready_new = true;
   }
   g_frames_in.fetch_add(1);

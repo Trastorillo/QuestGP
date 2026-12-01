@@ -81,6 +81,8 @@ class Overlay {
   virtual void prepare(SDL_GPUCommandBuffer* cmd) = 0;
   // In the window's render pass, over the whole window.
   virtual void draw(SDL_GPUCommandBuffer* cmd, SDL_GPURenderPass* pass) = 0;
+  // Whether it draws anything now (the headset gives it a layer of its own then).
+  virtual bool showing() const { return true; }
 };
 
 // A shader as SPIR-V (Vulkan) and, if built with it, the Metal Shading Language.
@@ -115,9 +117,10 @@ class Renderer {
   // off-screen image of `width` x `height` instead of a window, read back and
   // handed to the sink a frame or two later, as RGBA8 rows from the top (on
   // the thread that renders). The window, if any, is not drawn to.
-  // With stereo (set_stereo), each picture holds both eyes side by side
-  // (left, right: `width` is twice the eye's).
-  using XrSink = void (*)(const u8* rgba, u32 width, u32 height, bool stereo);
+  // Each picture holds panels side by side, each `width` / their count
+  // wide: the game (both eyes with stereo: left, right), then the overlay
+  // (the menu) on its own, premultiplied over transparency, when `menu`.
+  using XrSink = void (*)(const u8* rgba, u32 width, u32 height, bool stereo, bool menu);
   void set_xr_output(XrSink sink, u32 width, u32 height) {
     xr_sink_ = sink;
     xr_width_ = width;
@@ -259,6 +262,8 @@ class Renderer {
   u32 xr_width_ = 0, xr_height_ = 0;
   SDL_GPUTexture* xr_texture_ = nullptr;
   SDL_GPUTexture* xr_texture_right_ = nullptr;  // the right eye's (stereo)
+  SDL_GPUTexture* xr_menu_texture_ = nullptr;   // the overlay's own panel
+  bool xr_menu_frame_ = false;                  // the picture being recorded has it
   bool xr_stereo_frame_ = false;  // the picture being recorded holds both eyes
   // The last stereo frame's left-eye XFB (the right eye's is last_xfb_), for
   // redraw() to show both eyes again (the menu over a paused game).
@@ -270,6 +275,7 @@ class Renderer {
     std::shared_ptr<SDL_GPUFence> fence;
     u64 serial = 0;
     bool stereo = false;
+    bool menu = false;
   };
   static constexpr int kXrSlots = 3;
   XrSlot xr_slots_[kXrSlots];

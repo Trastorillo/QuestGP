@@ -91,6 +91,7 @@ class Menu final : public video::Overlay {
   // Whether there is anything to draw (the menu, a notice, "Paused", or the
   // profiler's overlay).
   bool visible() const;
+  bool showing() const override { return visible(); }
 
   // Lays the menu out for the next presented frame.
   void update(MenuModel& model);

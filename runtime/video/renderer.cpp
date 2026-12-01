@@ -173,6 +173,7 @@ Renderer::~Renderer() {
       if (slot.transfer) SDL_ReleaseGPUTransferBuffer(device_, slot.transfer);
     if (xr_texture_) SDL_ReleaseGPUTexture(device_, xr_texture_);
     if (xr_texture_right_) SDL_ReleaseGPUTexture(device_, xr_texture_right_);
+    if (xr_menu_texture_) SDL_ReleaseGPUTexture(device_, xr_menu_texture_);
     if (xr_left_xfb_) SDL_ReleaseGPUTexture(device_, xr_left_xfb_);
   }
   SDL_DestroyGPUDevice(device_);
@@ -245,9 +246,10 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
     t.num_levels = 1;
     xr_texture_ = SDL_CreateGPUTexture(device_, &t);
     xr_texture_right_ = SDL_CreateGPUTexture(device_, &t);
-    SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 2 * xr_width_ * xr_height_ * 4, 0};
+    xr_menu_texture_ = SDL_CreateGPUTexture(device_, &t);
+    SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 3 * xr_width_ * xr_height_ * 4, 0};
     for (XrSlot& slot : xr_slots_) slot.transfer = SDL_CreateGPUTransferBuffer(device_, &info);
-    if (!xr_texture_ || !xr_texture_right_ || !xr_slots_[kXrSlots - 1].transfer) {
+    if (!xr_texture_ || !xr_texture_right_ || !xr_menu_texture_ || !xr_slots_[kXrSlots - 1].transfer) {
       *error = std::string("could not create the headset's image: ") + SDL_GetError();
       return false;
     }
@@ -943,9 +945,23 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
     SDL_GPUViewport all{0, 0, static_cast<float>(sw), static_cast<float>(sh), 0, 1};
     SDL_SetGPUViewport(pass, &all);
   }
-  if (overlay_) overlay_->draw(cmd, pass);
+  if (overlay_ && !xr_sink_) overlay_->draw(cmd, pass);
   SDL_EndGPURenderPass(pass);
   if (xr_sink_ && last) {
+    // The headset: the overlay on a panel of its own (the same for both
+    // eyes, in front of the screen), over transparency.
+    xr_menu_frame_ = overlay_ && overlay_->showing();
+    if (xr_menu_frame_) {
+      SDL_GPUColorTargetInfo menu{};
+      menu.texture = xr_menu_texture_;
+      menu.load_op = SDL_GPU_LOADOP_CLEAR;
+      menu.clear_color = {0, 0, 0, 0};
+      menu.store_op = SDL_GPU_STOREOP_STORE;
+      SDL_GPURenderPass* mp = SDL_BeginGPURenderPass(cmd, &menu, 1, nullptr);
+      overlay_->draw(cmd, mp);
+      SDL_EndGPURenderPass(mp);
+      stereo_pushed_ = false;
+    }
     xr_stereo_frame_ = eye != 0;
     xr_download(cmd);
   }
@@ -959,20 +975,23 @@ void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
     SDL_WaitForGPUFences(device_, true, &raw, 1);
     xr_deliver(false);
   }
-  // Stereo: both eyes side by side in the buffer (rows of 2 x width).
+  // The panels side by side in the buffer: the game (both eyes with
+  // stereo), then the overlay.
   SDL_GPUCopyPass* copy = SDL_BeginGPUCopyPass(cmd);
-  const u32 row = xr_stereo_frame_ ? 2 * xr_width_ : xr_width_;
-  for (int e = 0; e < (xr_stereo_frame_ ? 2 : 1); ++e) {
+  const u32 games = xr_stereo_frame_ ? 2 : 1, panels = games + (xr_menu_frame_ ? 1 : 0);
+  const u32 row = panels * xr_width_;
+  for (u32 e = 0; e < panels; ++e) {
     SDL_GPUTextureRegion src{};
-    src.texture = e ? xr_texture_right_ : xr_texture_;
+    src.texture = e == games ? xr_menu_texture_ : e ? xr_texture_right_ : xr_texture_;
     src.w = xr_width_;
     src.h = xr_height_;
     src.d = 1;
-    SDL_GPUTextureTransferInfo dst{slot.transfer, e ? xr_width_ * 4 : 0u, row, xr_height_};
+    SDL_GPUTextureTransferInfo dst{slot.transfer, e * xr_width_ * 4, row, xr_height_};
     SDL_DownloadFromGPUTexture(copy, &src, &dst);
   }
   SDL_EndGPUCopyPass(copy);
   slot.stereo = xr_stereo_frame_;
+  slot.menu = xr_menu_frame_;
   slot.serial = ++xr_serial_;
   xr_recorded_ = xr_next_;
   xr_next_ = (xr_next_ + 1) % kXrSlots;
@@ -997,7 +1016,8 @@ void Renderer::xr_deliver(bool wait_all) {
   }
   if (!newest) return;
   if (const void* p = SDL_MapGPUTransferBuffer(device_, newest->transfer, false)) {
-    xr_sink_(static_cast<const u8*>(p), newest->stereo ? 2 * xr_width_ : xr_width_, xr_height_, newest->stereo);
+    const u32 panels = (newest->stereo ? 2 : 1) + (newest->menu ? 1 : 0);
+    xr_sink_(static_cast<const u8*>(p), panels * xr_width_, xr_height_, newest->stereo, newest->menu);
     SDL_UnmapGPUTransferBuffer(device_, newest->transfer);
   }
 }

@@ -61,7 +61,7 @@
 #ifdef __ANDROID__
 // android/app/src/main/cpp/xr_layer.cpp
 extern "C" bool opengp_xr_active(unsigned* width, unsigned* height);
-extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo);
+extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu);
 
 extern "C" void opengp_xr_set_menu(bool open);
 #endif
