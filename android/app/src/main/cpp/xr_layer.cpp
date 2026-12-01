@@ -899,7 +899,7 @@ void view_housekeeping(bool flush) {
 }
 
 // The eyes for the next game frame (the immersive mode): located now, kept
-// by tag; their field narrowed vertically to the picture's 4:3.
+// by tag, with their whole field.
 void locate_eyes(XrTime time) {
   XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
   li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -916,12 +916,9 @@ void locate_eyes(XrTime time) {
   std::lock_guard lock(g_eyes_mutex);
   pair.tag = eyes.tag = ++g_eye_tag == 0 ? ++g_eye_tag : g_eye_tag;
   for (int e = 0; e < 2; ++e) {
-    XrFovf fov = views[e].fov;
-    const float l = std::tan(fov.angleLeft), r = std::tan(fov.angleRight);
-    const float u = std::tan(fov.angleUp), d = std::tan(fov.angleDown);
-    const float span = (r - l) * kHeight / kWidth, mid = (u + d) * 0.5f;
-    fov.angleUp = std::atan(mid + span * 0.5f);
-    fov.angleDown = std::atan(mid - span * 0.5f);
+    // The eye's whole field: the picture (4:3) is stretched over it (its
+    // pixels a little taller than wide), nothing above or below is lost.
+    const XrFovf fov = views[e].fov;
     pair.pose[e] = views[e].pose;
     pair.fov[e] = fov;
     eye_view_proj(views[e].pose, fov, eyes.view_proj[e]);
