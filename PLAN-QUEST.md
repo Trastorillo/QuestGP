@@ -82,6 +82,37 @@ Usa el mismo runtime: hay que generar su C++ (`tools/setup.py` con su ISO + gekk
 - Todo lo de VR (3D, escala, profundidad, mandos, memoria) es común a los dos.
 - Instalada el 01-12 con las dos ISO en las gafas. El selector se ve, y GP 2 arrancó desde él y corrió a ~50–60 fps. Las correcciones que encontró la revisión van en el commit siguiente, todavía sin instalar.
 
+## 0.4 (01-12-2026): ajustes 3D y menú
+- **Distancia de la cámara al kart** (`camera_distance`, de 1 a 3). La cámara no se engancha con los símbolos del juego, así que vale igual para GP y GP 2.
+  - Cada draw en perspectiva guarda cuánto se mueve su posición en clip del host si la cámara retrocede una unidad (`DrawCmd::camera_back`, sale de la proyección y del viewport).
+  - `tev.vert` le suma `(camera − 1) × foco` (el foco, suavizado despacio).
+  - Las capas planas a pantalla completa en perspectiva (lluvia, fundidos) no se mueven.
+  - Límite: también se mueven los draws en perspectiva que van a texturas (reflejos).
+- **Escala del mundo** (`world_scale`, del 25 al 100 %). El kart se ve delante de la pantalla, a esa fracción de su distancia: su disparidad cruzada sale de una IPD de 63 mm. Así parece más pequeño (maqueta).
+  - Es independiente del efecto 3D (`stereo_strength`, separación en el infinito) y de la profundidad (`stereo_depth`).
+  - Con el efecto 3D a 0 no hace nada.
+- **Menú en capa propia.** El overlay (menú, avisos, perfilador) se dibuja una vez sobre transparencia, se lee junto a la imagen del juego y se muestra como un quad con mezcla, un poco por delante de la pantalla. Antes salía partido entre los ojos.
+- **Página «Realidad virtual» del menú:** modo, cámara, escala, efecto 3D, profundidad, tamaño y distancia de la pantalla, y Hz.
+  - Se aplica al momento y se guarda en `xr.ini` un segundo después del último cambio, y también al parar la sesión.
+  - Los grips hacen de LB/RB con el menú abierto.
+  - Los atajos con el grip derecho siguen funcionando.
+
+## 0.5 experimental (01-12-2026): modo inmersivo
+- **Modo 2:** los fotogramas con draws en perspectiva se dibujan una vez por ojo desde los ojos reales.
+  - `DrawCmd::unproject` devuelve el vértice al espacio de vista de la cámara del juego.
+  - Se escala para que el kart quede a 1,6 m (× escala del mundo).
+  - Se proyecta con la proyección × vista del ojo en LOCAL, con la cámara del juego donde empezó la cabeza.
+  - El campo de visión se ajusta al rectángulo de la copia XFB.
+  - La capa XR lo muestra como capa de proyección con las poses con las que se dibujó, así que el compositor corrige el giro de cabeza.
+  - Las pantallas sin perspectiva siguen en la pantalla gigante.
+- **Falta:**
+  - HUD: los draws ortográficos se omiten. La idea es dibujarlos en una pasada aparte sobre transparencia y mostrarlos en un panel flotante.
+  - Horizonte estable: el mundo gira con la cámara del juego. Haría falta conocer la orientación de la cámara para quitar balanceo y cabeceo.
+  - Viñeta.
+  - Niebla: usa la profundidad del juego, así que en inmersivo sale aproximada.
+  - Redibujar a 90 Hz con la pose nueva: ahora es a 60, y el compositor reproyecta.
+- Sin medir todavía en las gafas.
+
 ## Qué falta comprobar / puede fallar
 1. **Primer arranque en el visor (lo más importante).** Comprobar:
    - Que SDL3 crea el dispositivo Vulkan sin ventana reclamada.
