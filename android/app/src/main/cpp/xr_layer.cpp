@@ -597,7 +597,7 @@ void update_pad(XrTime time) {
   // Both grips held: the hands hold a wheel. The line from the left hand to
   // the right one tilting down to the right turns right.
   static bool wheel_logged = false;
-  if (get_float(g_xr.squeeze, 0) > 0.5f && get_float(g_xr.squeeze, 1) > 0.5f && g_xr.hands[0].grip_valid &&
+  if (get_float(g_xr.squeeze, 0) > 0.6f && get_float(g_xr.squeeze, 1) > 0.6f && g_xr.hands[0].grip_valid &&
       g_xr.hands[1].grip_valid) {
     const XrVector3f l = g_xr.hands[0].grip.position, r = g_xr.hands[1].grip.position;
     const float dx = r.x - l.x, dz = r.z - l.z, dy = r.y - l.y;
@@ -615,7 +615,7 @@ void update_pad(XrTime time) {
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX, axis(steer));
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY, axis(-left.y));
   // (the right stick with the right grip alone is the 3D screen's: below)
-  const bool grip_stick = get_float(g_xr.squeeze, 1) > 0.5f && get_float(g_xr.squeeze, 0) < 0.3f;
+  const bool grip_stick = get_float(g_xr.squeeze, 1) > 0.6f && get_float(g_xr.squeeze, 0) < 0.6f;
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX, axis(grip_stick ? 0.0f : right.x));
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY, axis(grip_stick ? 0.0f : -right.y));
   // Triggers: 0..32767.
@@ -629,7 +629,23 @@ void update_pad(XrTime time) {
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_LEFT_STICK, get_bool(g_xr.stick_click, 0));
   // The 3D screen's controls: the right grip alone with the right stick
 // (click: 3D on/off; up/down: the world's scale; left/right: the depth).
-  const bool right_grip_only = get_float(g_xr.squeeze, 1) > 0.5f && get_float(g_xr.squeeze, 0) < 0.3f;
+  // (a finger resting on the left grip does not count as holding it)
+  const bool right_grip_only = get_float(g_xr.squeeze, 1) > 0.6f && get_float(g_xr.squeeze, 0) < 0.6f;
+  // A tick in the right hand for every 10 % the scale or the depth moves.
+  static float tick_log = 0.0f;
+  auto tick = [&](float log_step) {
+    tick_log += std::fabs(log_step);
+    if (tick_log < 0.0953f) return;  // ln 1.1
+    tick_log = 0.0f;
+    XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+    hi.action = g_xr.haptic;
+    hi.subactionPath = g_xr.hands[1].path;
+    XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
+    v.amplitude = 0.4f;
+    v.duration = 20'000'000;
+    v.frequency = XR_FREQUENCY_UNSPECIFIED;
+    xrApplyHapticFeedback(g_xr.session, &hi, reinterpret_cast<XrHapticBaseHeader*>(&v));
+  };
   const bool right_click = get_bool(g_xr.stick_click, 1);
   static bool click_was = false;
   static auto last_pad = std::chrono::steady_clock::now();
@@ -644,6 +660,7 @@ void update_pad(XrTime time) {
     if (std::fabs(right.x) > 0.3f && std::fabs(right.x) > std::fabs(right.y)) {
       // Right: the scene further back.
       const float v = std::clamp(g_stereo_depth.load() * std::exp(right.x * 0.8f * dt), 0.5f, 5.0f);
+      tick(right.x * 0.8f * dt);
       g_stereo_depth = v;
       g_depth_changed = true;
       static auto last_depth_log = now;
@@ -654,6 +671,7 @@ void update_pad(XrTime time) {
     } else if (std::fabs(right.y) > 0.3f) {
       // Up: a bigger world (less separation); down: a model.
       const float v = std::clamp(g_world_scale.load() * std::exp(right.y * 0.8f * dt), 0.25f, 3.0f);
+      tick(right.y * 0.8f * dt);
       g_world_scale = v;
       g_scale_changed = true;
       static auto last_log = now;
