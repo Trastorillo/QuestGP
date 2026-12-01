@@ -1051,17 +1051,24 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
       unproject[3] = (static_cast<float>(kEfbHeight) / (2.0f * vp.ht) - vp.y0 / vp.ht + p[3]) / p[2];
     }
   }
+  // host z / w = (zrange (p4 vz + p5)(1 - 1e-7) + farz w) / 2^24 / w, w = -vz.
+  float depth[2] = {0, 0};
+  if (xf_.perspective()) {
+    const float* p = xf_.projection();
+    depth[0] = (vp.farz - vp.zrange * p[4] * (1.0f - 1e-7f)) * (1.0f / 16777216.0f);
+    depth[1] = vp.zrange * p[5] * (1.0f - 1e-7f) * (1.0f / 16777216.0f);
+  }
   // Extend the previous draw if nothing else happened in between.
   if (!f.commands.empty() && f.commands.back().type == Command::Type::Draw) {
     DrawCmd& last = f.draws[f.commands.back().index];
     if (last.state == state && last.first_index + last.index_count == first && last.perspective == xf_.perspective() &&
-        std::memcmp(last.camera_back, back, sizeof(back)) == 0 && std::memcmp(last.unproject, unproject, sizeof(unproject)) == 0) {
+        std::memcmp(last.camera_back, back, sizeof(back)) == 0 && std::memcmp(last.unproject, unproject, sizeof(unproject)) == 0 && std::memcmp(last.depth, depth, sizeof(depth)) == 0) {
       last.index_count += added;
       return;
     }
   }
   f.draws.push_back({state, first, added, xf_.perspective(), {back[0], back[1], back[2], back[3]},
-                     {unproject[0], unproject[1], unproject[2], unproject[3]}});
+                     {unproject[0], unproject[1], unproject[2], unproject[3]}, {depth[0], depth[1]}});
   f.commands.push_back({Command::Type::Draw, static_cast<u32>(f.draws.size() - 1)});
 }
 

@@ -809,6 +809,8 @@ void Renderer::push_stereo(const gx::DrawCmd& d) {
     const float kart = camera_focus_ + camera_back_;
     u[8] = 1.0f;
     u[9] = kart > 0.0f ? immersive_kart_ / kart : 0.01f;
+    u[10] = d.depth[0];
+    u[11] = d.depth[1];
     std::memcpy(&u[12], d.unproject, sizeof(d.unproject));
     // The eye's projection x view, then the picture's rectangle in the EFB:
     // x' = sx x + ox w, y' = sy y + oy w (rows 0 and 1 from rows 0, 1 and 3).

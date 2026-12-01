@@ -122,6 +122,8 @@ struct DrawCmd {
   // position: x = [0] * clip.x + [1] * w, y = [2] * clip.y + [3] * w,
   // z = -w (the headset's immersive mode).
   float unproject[4] = {};
+  // And its EFB depth as a function of the view depth: z / w = [0] + [1] / w.
+  float depth[2] = {};
   bool operator==(const DrawCmd&) const = default;
 };
 

@@ -27,7 +27,7 @@ layout(location = 10) in vec3 in_tex7;
 // (gx::DrawCmd::camera_back) times the units (the headset's camera
 // distance), added first.
 // immersive (the headset's immersive mode, perspective draws): x 1 on, y
-// metres per game unit; unproject: the draw's view space from its clip
+// metres per game unit, z and w the draw's depth function (gx::DrawCmd::depth); unproject: the draw's view space from its clip
 // position (gx::DrawCmd::unproject); view_proj: the eye's projection x view
 // (the LOCAL space, metres). The game camera's view space becomes the room's,
 // the game camera where the player's head started.
@@ -47,9 +47,12 @@ void main() {
   vec4 pos = in_pos + camera;
   if (immersive.x != 0.0) {
     vec3 v = vec3(unproject.x * pos.x + unproject.y * pos.w, unproject.z * pos.y + unproject.w * pos.w, -pos.w);
-    // The game's own depth (EFB depth / w) kept: its fog and depth tests
-    // read it (the eye's projection only places the vertex).
-    float game_depth = pos.z / pos.w;
+    // The depth is the game's function of the view depth (its fog, its depth
+    // tests and decal offsets stay as they were), taken of the distance from
+    // the camera instead: right in every direction the player looks, also
+    // beside and behind the game camera (what is in front of its near plane
+    // is held at the nearest depth, never cut away).
+    float game_depth = clamp(immersive.z + immersive.w / max(length(v), 1e-4), 0.0, 1.0);
     pos = view_proj * vec4(v * immersive.y, 1.0);
     pos.z = game_depth * pos.w;
   } else if (stereo.z != 0.0) {
