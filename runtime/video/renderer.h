@@ -261,6 +261,10 @@ class Renderer {
   // only those are moved per eye. And the draw being drawn's.
   std::vector<bool> to_picture_;
   bool draw_to_picture_ = true;
+ public:
+  void set_debug_no_depth(bool on) { debug_no_depth_ = on; }
+ private:
+  bool debug_no_depth_ = false;
   unsigned immersive_last_tag_ = 0;  // the last frame's, for redraw()
   // The XFB copy's rectangle in the EFB as an NDC transform (x, y scale,
   // x, y offset): the eyes' field is the picture's, not the EFB's.

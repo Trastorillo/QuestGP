@@ -19,6 +19,7 @@ struct OpengpXrView {
   float screen_distance;  // metres
   float refresh;          // Hz
   int draw_around;        // immersive: what the game draws around the player (0 as the game, 1 wide, 2 all)
+  int debug_depth;        // diagnosis: 1 the immersive picture's 3D without the depth test (xr.ini debug_depth)
   // Derived, read only:
   float popout;           // how far in front of the screen things may come (of `effect`)
   float kart_disparity;   // the world scale as the kart's crossed disparity (host NDC)

@@ -1033,6 +1033,7 @@ int run(const Game& game, int argc, char** argv) {
           p.kart_disparity = now.kart_disparity;
           p.camera = now.camera;
           renderer.set_stereo(p);
+          renderer.set_debug_no_depth(now.debug_depth == 1);
           // Immersive: the latest eyes; the kart 1.6 m away at world scale 1.
           OpengpXrEyes eyes{};
           const bool immersive = now.mode == 2 && opengp_xr_eyes(&eyes);

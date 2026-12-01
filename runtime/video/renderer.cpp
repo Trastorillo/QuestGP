@@ -766,6 +766,14 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
     pipeline = memo;
   }
   if (!pipeline) pipeline = tev_pipeline(s.pipeline);
+  // Diagnosis (xr.ini debug_depth = 1): the immersive picture's 3D draws
+  // without the depth test, to tell what the depth hides from what never
+  // arrives.
+  if (immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && debug_no_depth_) {
+    gx::PipelineKey key = s.pipeline;
+    key.bits &= ~(1u << 17);
+    pipeline = tev_pipeline(key);
+  }
   if (!pipeline) return;
   if (pipeline != bound_pipeline_) {
     SDL_BindGPUGraphicsPipeline(pass_, pipeline);

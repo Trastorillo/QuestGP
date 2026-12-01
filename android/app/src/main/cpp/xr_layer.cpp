@@ -86,6 +86,7 @@ struct Config {
   float camera_distance = 1.0f;
   int mode = -1;  // xr.ini mode (0 flat, 1 3D, 2 immersive); -1: from `stereo`
   int draw_around = 1;
+  int debug_depth = 0;
   bool enabled = true;
 };
 
@@ -118,6 +119,7 @@ Config read_config(const std::string& path) {
     else if (key == "camera_distance" && v > 0) c.camera_distance = std::clamp(v, 1.0f, 3.0f);
     else if (key == "mode") c.mode = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "draw_around") c.draw_around = std::clamp(static_cast<int>(v), 0, 2);
+    else if (key == "debug_depth") c.debug_depth = static_cast<int>(v);
     else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
   return c;
@@ -1087,6 +1089,7 @@ extern "C" bool opengp_xr_start(void) {
     g_view.refresh = c.refresh;
     g_view.popout = c.stereo_popout;
     g_view.draw_around = c.draw_around;
+    g_view.debug_depth = c.debug_depth;
   }
   g_write.assign(bytes, 0);
   g_ready.assign(bytes, 0);
