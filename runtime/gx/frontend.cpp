@@ -1062,13 +1062,13 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   if (!f.commands.empty() && f.commands.back().type == Command::Type::Draw) {
     DrawCmd& last = f.draws[f.commands.back().index];
     if (last.state == state && last.first_index + last.index_count == first && last.perspective == xf_.perspective() &&
-        std::memcmp(last.camera_back, back, sizeof(back)) == 0 && std::memcmp(last.unproject, unproject, sizeof(unproject)) == 0 && std::memcmp(last.depth, depth, sizeof(depth)) == 0) {
+        std::memcmp(last.camera_back, back, sizeof(back)) == 0 && std::memcmp(last.unproject, unproject, sizeof(unproject)) == 0 && std::memcmp(last.depth, depth, sizeof(depth)) == 0 && last.screen_layer == screen_layer) {
       last.index_count += added;
       return;
     }
   }
   f.draws.push_back({state, first, added, xf_.perspective(), {back[0], back[1], back[2], back[3]},
-                     {unproject[0], unproject[1], unproject[2], unproject[3]}, {depth[0], depth[1]}});
+                     {unproject[0], unproject[1], unproject[2], unproject[3]}, {depth[0], depth[1]}, screen_layer});
   f.commands.push_back({Command::Type::Draw, static_cast<u32>(f.draws.size() - 1)});
 }
 

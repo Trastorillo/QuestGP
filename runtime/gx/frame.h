@@ -124,6 +124,11 @@ struct DrawCmd {
   float unproject[4] = {};
   // And its EFB depth as a function of the view depth: z / w = [0] + [1] / w.
   float depth[2] = {};
+  // A flat layer over the whole picture drawn in perspective (rain, a fade, a
+  // lens effect: one depth, the whole EFB): the immersive mode leaves it out
+  // (placed in the room it would hang in front of the player and hide what
+  // lies behind it).
+  bool screen_layer = false;
   bool operator==(const DrawCmd&) const = default;
 };
 

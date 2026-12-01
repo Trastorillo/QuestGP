@@ -757,7 +757,7 @@ void Renderer::end_pass() {
 }
 
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
-  if (immersive_frame_ && eye_ != 0 && !d.perspective && draw_to_picture_) return;  // the picture's 2D: not in the room
+  if (immersive_frame_ && eye_ != 0 && (!d.perspective || d.screen_layer) && draw_to_picture_) return;  // the picture's 2D: not in the room
   const gx::DrawState& s = f.states[d.state];
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
   if (specialise_ && !msl_ && d.state < spec_memo_.size()) {
