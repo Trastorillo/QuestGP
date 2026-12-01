@@ -748,6 +748,9 @@ void update_pad(XrTime time) {
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_DOWN, menu && right.y < -0.6f);
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_LEFT, menu && right.x < -0.6f);
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_DPAD_RIGHT, menu && right.x > 0.6f);
+  // The grips as LB / RB while the menu is open: its previous and next page.
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_LEFT_SHOULDER, g_menu_open.load() && get_float(g_xr.squeeze, 0) > 0.6f);
+  SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER, g_menu_open.load() && get_float(g_xr.squeeze, 1) > 0.6f);
 
   // The game's force feedback: the hands vibrate while it lasts.
   const bool rumbling = now_ms() < g_rumble_until_ms.load();
