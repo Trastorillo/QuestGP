@@ -113,6 +113,23 @@ Usa el mismo runtime: hay que generar su C++ (`tools/setup.py` con su ISO + gekk
   - Redibujar a 90 Hz con la pose nueva: ahora es a 60, y el compositor reproyecta.
 - Sin medir todavía en las gafas.
 
+## 0.5 en las gafas (01-12-2026, tarde): inmersivo corregido
+Arreglos probados en el Quest 3 (sobre todo en el puente de Yoshi):
+- **Suelo negro:** el mapa de sombra de los karts se dibuja en 2D en una textura y el inmersivo lo omitía. Ahora los dibujos que van a texturas (los que acaban en una copia a textura con limpieza) se hacen tal cual; solo la imagen final se mueve por ojo.
+- **Parpadeo cerca de la cámara:** la profundidad sale de la función de profundidad del juego aplicada a la distancia real a su cámara, no a la profundidad plana.
+- **Lo que desaparecía bajo la cámara:**
+  - Se amplían cada fotograma las pirámides de descarte del juego, que se crean una sola vez ("Dibujar alrededor": como el juego, amplio o todo).
+  - Se abre el descarte cercano del gestor de dibujo (`clDrawMan_AddSorted`).
+  - Se quita el recorte por rectángulo del juego y el descarte de caras en la CPU.
+  - La causa final de la placa del puente era que su profundidad no varía en línea recta sobre la imagen del ojo: un triángulo grande interpolado desde sus esquinas quedaba detrás de las vigas. Ahora la profundidad se calcula por píxel (variante IMMERSIVE_DEPTH de `tev.frag`), solo en los dibujos cerca de la cámara.
+- **Pantalla 3D:** lo cercano se acerca suavemente al tope, sin aplastarse.
+- **Otros:**
+  - Las ISOs también se buscan en la carpeta Download de las gafas (permiso de acceso a todos los archivos).
+  - Selector de resolución también en la página Realidad virtual.
+  - Volcado GX bajo demanda (`user/gxdump`) e interruptor de diagnóstico `debug_depth`.
+- **Rendimiento** (demo, con ruido): juego a 40–50 fps en 3D e inmersivo, GPU al 50–70 %, ningún hilo de CPU saturado. 1× y 2× rinden casi igual. Pendiente: medir en carreras reales y buscar la espera entre CPU y GPU.
+- **Código:** github.com/Trastorillo/QuestGP, rama `quest`.
+
 ## Qué falta comprobar / puede fallar
 1. **Primer arranque en el visor (lo más importante).** Comprobar:
    - Que SDL3 crea el dispositivo Vulkan sin ventana reclamada.
