@@ -47,7 +47,11 @@ void main() {
   vec4 pos = in_pos + camera;
   if (immersive.x != 0.0) {
     vec3 v = vec3(unproject.x * pos.x + unproject.y * pos.w, unproject.z * pos.y + unproject.w * pos.w, -pos.w);
+    // The game's own depth (EFB depth / w) kept: its fog and depth tests
+    // read it (the eye's projection only places the vertex).
+    float game_depth = pos.z / pos.w;
     pos = view_proj * vec4(v * immersive.y, 1.0);
+    pos.z = game_depth * pos.w;
   } else if (stereo.z != 0.0) {
     pos.x += stereo.x * max(pos.w - stereo.y, -stereo.w * pos.w);
   }
