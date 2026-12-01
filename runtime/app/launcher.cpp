@@ -1020,6 +1020,7 @@ int run(const Game& game, int argc, char** argv) {
             if (vr_view.screen_width != seen.screen_width) merged.screen_width = vr_view.screen_width;
             if (vr_view.screen_distance != seen.screen_distance) merged.screen_distance = vr_view.screen_distance;
             if (vr_view.refresh != seen.refresh) merged.refresh = vr_view.refresh;
+            if (vr_view.draw_around != seen.draw_around) merged.draw_around = vr_view.draw_around;
             opengp_xr_set_view(&merged);
             opengp_xr_get_view(&now);
           }
@@ -1036,6 +1037,8 @@ int run(const Game& game, int argc, char** argv) {
           OpengpXrEyes eyes{};
           const bool immersive = now.mode == 2 && opengp_xr_eyes(&eyes);
           renderer.set_immersive(immersive, eyes.tag, immersive ? eyes.view_proj : nullptr, 1.6f * now.world_scale);
+          gx::Frontend::g_cull_widen.store(immersive ? static_cast<u32>(std::clamp(now.draw_around, 0, 2)) : 0u,
+                                           std::memory_order_relaxed);
         }
       }
 #endif

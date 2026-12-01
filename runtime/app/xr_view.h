@@ -18,6 +18,7 @@ struct OpengpXrView {
   float screen_width;     // metres
   float screen_distance;  // metres
   float refresh;          // Hz
+  int draw_around;        // immersive: what the game draws around the player (0 as the game, 1 wide, 2 all)
   // Derived, read only:
   float popout;           // how far in front of the screen things may come (of `effect`)
   float kart_disparity;   // the world scale as the kart's crossed disparity (host NDC)

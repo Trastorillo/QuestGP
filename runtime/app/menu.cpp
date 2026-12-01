@@ -662,6 +662,12 @@ void Menu::page_vr(MenuModel& m) {
   if (w::row_choice({"Modo", "Inmersivo: dentro de la carrera, sin pantalla (experimental: sin HUD; puede marear)."}, &mode, kModes)) v.mode = mode;
   take_focus();
 
+  static const std::vector<std::string> kAround = {"Como el juego", "Amplio (unos 155\xC2\xB0)", "Todo lo de delante (180\xC2\xB0)"};
+  int around = std::clamp(v.draw_around, 0, 2);
+  if (w::row_choice({"Dibujar alrededor", "Inmersivo: el juego dibuja tambi\xC3\xA9n lo que queda a los lados (m\xC3\xA1s trabajo para la GPU). Detr\xC3\xA1s de la c\xC3\xA1mara no llega."},
+                    &around, kAround))
+    v.draw_around = around;
+
   w::section("C\xC3\xA1mara y mundo");
   w::row_slider({"Distancia de la c\xC3\xA1mara", "La c\xC3\xA1mara del juego m\xC3\xA1s lejos del kart: el kart m\xC3\xA1s peque\xC3\xB1o y m\xC3\xA1s pista a la vista."},
                 &v.camera, 1.0f, 3.0f, 0.05f, "%.2f\xC3\x97");

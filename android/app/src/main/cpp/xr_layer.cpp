@@ -85,6 +85,7 @@ struct Config {
   float stereo_depth = 1.0f;
   float camera_distance = 1.0f;
   int mode = -1;  // xr.ini mode (0 flat, 1 3D, 2 immersive); -1: from `stereo`
+  int draw_around = 1;
   bool enabled = true;
 };
 
@@ -116,6 +117,7 @@ Config read_config(const std::string& path) {
     else if (key == "world_scale" && v > 0) c.world_scale = std::clamp(v, 0.25f, 1.0f);
     else if (key == "camera_distance" && v > 0) c.camera_distance = std::clamp(v, 1.0f, 3.0f);
     else if (key == "mode") c.mode = std::clamp(static_cast<int>(v), 0, 2);
+    else if (key == "draw_around") c.draw_around = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
   return c;
@@ -541,6 +543,7 @@ void save_view(const OpengpXrView& v) {
   put("screen_width", v.screen_width, "%.2f");
   put("screen_distance", v.screen_distance, "%.2f");
   put("refresh", v.refresh, "%.0f");
+  put("draw_around", static_cast<float>(v.draw_around), "%.0f");
   save_xr_values(values);
   XRLOG("view saved: 3D %d, effect %.4f, depth %.2f, world scale %.2f, camera %.2f, screen %.2f m at %.2f m, %.0f Hz",
         v.mode, v.effect, v.depth, v.world_scale, v.camera, v.screen_width, v.screen_distance, v.refresh);
@@ -1086,6 +1089,7 @@ extern "C" bool opengp_xr_start(void) {
     g_view.screen_distance = c.screen_distance;
     g_view.refresh = c.refresh;
     g_view.popout = c.stereo_popout;
+    g_view.draw_around = c.draw_around;
   }
   g_write.assign(bytes, 0);
   g_ready.assign(bytes, 0);
@@ -1124,6 +1128,7 @@ extern "C" void opengp_xr_set_view(const OpengpXrView* v) {
   n.depth = std::clamp(n.depth, 0.5f, 5.0f);
   n.world_scale = std::clamp(n.world_scale, 0.25f, 1.0f);
   n.camera = std::clamp(n.camera, 1.0f, 3.0f);
+  n.draw_around = std::clamp(n.draw_around, 0, 2);
   n.screen_width = std::clamp(n.screen_width, 0.5f, 30.0f);
   n.screen_distance = std::clamp(n.screen_distance, 0.5f, 50.0f);
   n.popout = g_view.popout;

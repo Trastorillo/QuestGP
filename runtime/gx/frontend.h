@@ -74,6 +74,10 @@ class Frontend {
   // The side asked for last, for game code that needs the picture's shape
   // (games/*/patches.cpp).
   static inline std::atomic<u32> g_widescreen_side{0};
+  // The headset's immersive mode: the games' culling frustum widened so that
+  // what the player sees around them is drawn (games/common/widescreen.h):
+  // 0 as the game, 1 wide, 2 as wide as a frustum goes.
+  static inline std::atomic<u32> g_cull_widen{0};
 
   // Command stream input (see gx::Decoder). `cp` is the CP register file.
   void bp_write(u8 reg, u32 value);
