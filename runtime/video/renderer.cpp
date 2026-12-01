@@ -791,8 +791,8 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
 
 void Renderer::push_stereo(bool perspective) {
   const bool on = eye_ != 0 && perspective && stereo_focus_ > 0.0f;
-  const float u[4] = {on ? 0.5f * static_cast<float>(eye_) * stereo_strength_ : 0.0f, on ? stereo_focus_ : 0.0f,
-                      on ? 1.0f : 0.0f, 0.0f};
+  const float u[4] = {on ? 0.5f * static_cast<float>(eye_) * stereo_strength_ : 0.0f, on ? stereo_focus_ / stereo_depth_ : 0.0f,
+                      on ? 1.0f : 0.0f, on ? stereo_popout_ : 0.0f};
   if (stereo_pushed_ && std::memcmp(u, pushed_stereo_, sizeof(u)) == 0) return;
   SDL_PushGPUVertexUniformData(cmd_, 0, u, sizeof(u));
   std::memcpy(pushed_stereo_, u, sizeof(u));
@@ -800,8 +800,8 @@ void Renderer::push_stereo(bool perspective) {
 }
 
 void Renderer::choose_focus(const gx::Frame& f) {
-  // What the camera looks at is near the screen's plane: a low percentile of
-  // the perspective vertices' depth (the kart and the road just ahead), eased
+  // The nearest of the scene is on the screen's plane: a low percentile of
+  // the perspective vertices' depth (the kart; the rest goes in behind), eased
   // so that the 3D does not jump.
   std::vector<float> depths;
   depths.reserve(4096);
@@ -823,7 +823,7 @@ void Renderer::choose_focus(const gx::Frame& f) {
     at += d.index_count;
   }
   if (depths.size() < 16) return;
-  auto nth = depths.begin() + static_cast<std::ptrdiff_t>(depths.size() * 3 / 10);
+  auto nth = depths.begin() + static_cast<std::ptrdiff_t>(depths.size() / 20);
   std::nth_element(depths.begin(), nth, depths.end());
   const float target = *nth;
   if (stereo_focus_ <= 0.0f) stereo_focus_ = target;

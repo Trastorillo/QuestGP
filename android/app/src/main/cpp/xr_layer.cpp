@@ -21,7 +21,13 @@
 // screen_distance (3.2), screen_height (0: eye height; metres up or down),
 // refresh (90), wheel_degrees (the turn for full lock, 75), xr (0: off),
 // stereo (1: the 3D screen, 0: flat), stereo_strength (the eyes' separation
-// at infinity, host NDC: 0.02; 0.03 is about a 4 m screen's 6 cm).
+// at infinity, host NDC: 0.016; 0.03 is about a 4 m screen's 6 cm),
+// stereo_popout (how far in front of the screen things may come, a fraction
+// of that separation: 0.2; 0 keeps everything behind the screen), world_scale
+// (1; more: the world looks like a model, less: big; right grip + right stick
+// up/down), stereo_depth (1.2: the kart a little behind the screen; more: the
+// scene further back; right grip + right stick left/right). The headset saves
+// both when the grip is let go.
 //
 // The 3D screen (0.2): the renderer draws each frame once per eye
 // (video::Renderer::set_stereo) and hands both side by side; each eye's quad
@@ -67,7 +73,10 @@ struct Config {
   float refresh = 90.0f;
   float wheel_degrees = 75.0f;
   bool stereo = true;
-  float stereo_strength = 0.02f;
+  float stereo_strength = 0.016f;
+  float stereo_popout = 0.2f;
+  float world_scale = 1.0f;
+  float stereo_depth = 1.2f;
   bool enabled = true;
 };
 
@@ -95,6 +104,9 @@ Config read_config(const std::string& path) {
     else if (key == "xr") c.enabled = v != 0.0f;
     else if (key == "stereo") c.stereo = v != 0.0f;
     else if (key == "stereo_strength") c.stereo_strength = std::clamp(v, 0.0f, 0.035f);
+    else if (key == "stereo_popout") c.stereo_popout = std::clamp(v, 0.0f, 1.0f);
+    else if (key == "world_scale" && v > 0) c.world_scale = std::clamp(v, 0.25f, 3.0f);
+    else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
   return c;
 }
@@ -106,7 +118,44 @@ std::vector<unsigned char> g_write, g_ready, g_upload;  // rows from the bottom 
 bool g_ready_new = false;
 bool g_ready_stereo = false, g_upload_stereo = false;  // which hold both eyes
 std::atomic<bool> g_stereo_on{true};
-std::atomic<float> g_stereo_strength{0.02f};
+std::atomic<float> g_stereo_strength{0.016f};
+// The world's scale on the 3D screen (xr.ini world_scale, right grip + right
+// stick): more separation between the eyes makes the game's world look
+// smaller (a model), less makes it look big. The 3D's strength times it.
+std::atomic<float> g_world_scale{1.0f};
+bool g_scale_changed = false;  // the XR thread's: save when the grip is let go
+// How far the screen's plane goes into the scene (xr.ini stereo_depth, right
+// grip + right stick left/right): 1 puts the nearest of it (the kart) on the
+// screen; more pushes everything further back.
+std::atomic<float> g_stereo_depth{1.2f};
+bool g_depth_changed = false;
+std::string g_xr_ini;
+
+// Sets one key of xr.ini (its line replaced, or added).
+void save_xr_value(const std::string& key, const std::string& value) {
+  std::vector<std::string> lines;
+  {
+    std::ifstream in(g_xr_ini);
+    std::string line;
+    while (std::getline(in, line)) lines.push_back(line);
+  }
+  bool found = false;
+  for (std::string& line : lines) {
+    const auto eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    std::string k = line.substr(0, eq);
+    k.erase(k.find_last_not_of(" \t\r") + 1);
+    k.erase(0, k.find_first_not_of(" \t"));
+    if (k == key) {
+      line = key + " = " + value;
+      found = true;
+    }
+  }
+  if (!found) lines.push_back(key + " = " + value);
+  std::ofstream out(g_xr_ini, std::ios::trunc);
+  for (const std::string& line : lines) out << line << '\n';
+  if (!out) XRLOG("could not write %s", g_xr_ini.c_str());
+}
 std::atomic<unsigned> g_frames_in{0};
 std::atomic<unsigned long long> g_sink_ns{0}, g_upload_ns{0};  // time in opengp_xr_frame / upload_picture
 std::atomic<unsigned> g_uploads{0};
@@ -568,7 +617,8 @@ void update_pad(XrTime time) {
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_START, get_bool(g_xr.y, -1));
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_GUIDE, get_bool(g_xr.menu, -1));
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_LEFT_STICK, get_bool(g_xr.stick_click, 0));
-  // The 3D screen's controls: the right grip alone with the right stick.
+  // The 3D screen's controls: the right grip alone with the right stick
+// (click: 3D on/off; up/down: the world's scale; left/right: the depth).
   const bool right_grip_only = get_float(g_xr.squeeze, 1) > 0.5f && get_float(g_xr.squeeze, 0) < 0.3f;
   const bool right_click = get_bool(g_xr.stick_click, 1);
   static bool click_was = false;
@@ -581,14 +631,41 @@ void update_pad(XrTime time) {
       g_stereo_on = !g_stereo_on.load();
       XRLOG("3D screen %s", g_stereo_on.load() ? "on" : "off");
     }
-    if (std::fabs(right.y) > 0.3f) {
-      const float v = std::clamp(g_stereo_strength.load() + right.y * 0.01f * dt, 0.0f, 0.035f);
-      g_stereo_strength = v;
+    if (std::fabs(right.x) > 0.3f && std::fabs(right.x) > std::fabs(right.y)) {
+      // Right: the scene further back.
+      const float v = std::clamp(g_stereo_depth.load() * std::exp(right.x * 0.8f * dt), 0.5f, 5.0f);
+      g_stereo_depth = v;
+      g_depth_changed = true;
+      static auto last_depth_log = now;
+      if (now - last_depth_log > std::chrono::milliseconds(500)) {
+        XRLOG("3D depth %.2f", v);
+        last_depth_log = now;
+      }
+    } else if (std::fabs(right.y) > 0.3f) {
+      // Up: a bigger world (less separation); down: a model.
+      const float v = std::clamp(g_world_scale.load() * std::exp(right.y * 0.8f * dt), 0.25f, 3.0f);
+      g_world_scale = v;
+      g_scale_changed = true;
       static auto last_log = now;
       if (now - last_log > std::chrono::milliseconds(500)) {
-        XRLOG("3D strength %.4f", v);
+        XRLOG("world scale %.2f", v);
         last_log = now;
       }
+    }
+  } else {
+    // Kept once the grip is let go.
+    char value[32];
+    if (g_scale_changed) {
+      g_scale_changed = false;
+      std::snprintf(value, sizeof(value), "%.2f", g_world_scale.load());
+      save_xr_value("world_scale", value);
+      XRLOG("world scale %s saved", value);
+    }
+    if (g_depth_changed) {
+      g_depth_changed = false;
+      std::snprintf(value, sizeof(value), "%.2f", g_stereo_depth.load());
+      save_xr_value("stereo_depth", value);
+      XRLOG("3D depth %s saved", value);
     }
   }
   // A click that toggled the 3D is not the game's until it is released.
@@ -751,7 +828,8 @@ void run() {
 // layer's thread then runs the session).
 extern "C" bool opengp_xr_start(void) {
   const char* home = std::getenv("OPENGP_HOME");
-  g_xr.config = read_config(std::string(home ? home : ".") + "/user/xr.ini");
+  g_xr_ini = std::string(home ? home : ".") + "/user/xr.ini";
+  g_xr.config = read_config(g_xr_ini);
   if (!g_xr.config.enabled) return false;
   if (const char* env = std::getenv("OPENGP_XR"); env && *env == '0') return false;
   if (!create_instance()) return false;
@@ -768,6 +846,8 @@ extern "C" bool opengp_xr_start(void) {
   const std::size_t bytes = std::size_t{2 * kWidth} * kHeight * 4;  // room for both eyes
   g_stereo_on = g_xr.config.stereo;
   g_stereo_strength = g_xr.config.stereo_strength;
+  g_world_scale = g_xr.config.world_scale;
+  g_stereo_depth = g_xr.config.stereo_depth;
   g_write.assign(bytes, 0);
   g_ready.assign(bytes, 0);
   g_upload.assign(bytes, 0);
@@ -777,8 +857,12 @@ extern "C" bool opengp_xr_start(void) {
 }
 
 // The launcher, every loop: the 3D screen's state (Renderer::set_stereo).
-extern "C" bool opengp_xr_stereo(float* strength) {
-  *strength = g_stereo_strength.load();
+extern "C" bool opengp_xr_stereo(float* strength, float* popout, float* depth) {
+  *depth = g_stereo_depth.load();
+  // A world shown smaller needs the eyes further apart in it: the
+  // separation grows as the scale shrinks (1 / scale).
+  *strength = std::min(0.035f, g_stereo_strength.load() / g_world_scale.load());
+  *popout = g_xr.config.stereo_popout;
   return g_stereo_on.load();
 }
 

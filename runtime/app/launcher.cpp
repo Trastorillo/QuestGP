@@ -61,7 +61,7 @@
 // android/app/src/main/cpp/xr_layer.cpp
 extern "C" bool opengp_xr_active(unsigned* width, unsigned* height);
 extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo);
-extern "C" bool opengp_xr_stereo(float* strength);
+extern "C" bool opengp_xr_stereo(float* strength, float* popout, float* depth);
 extern "C" void opengp_xr_set_menu(bool open);
 #endif
 
@@ -997,9 +997,9 @@ int run(const Game& game, int argc, char** argv) {
       }
 #ifdef __ANDROID__
       if (xr) {
-        float strength = 0.0f;
-        const bool stereo = opengp_xr_stereo(&strength);
-        renderer.set_stereo(stereo, strength);
+        float strength = 0.0f, popout = 0.0f, depth = 1.0f;
+        const bool stereo = opengp_xr_stereo(&strength, &popout, &depth);
+        renderer.set_stereo(stereo, strength, popout, depth);
       }
 #endif
       os::g_main_activity.set("handling the window's events");

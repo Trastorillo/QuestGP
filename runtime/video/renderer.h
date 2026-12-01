@@ -137,9 +137,15 @@ class Renderer {
   // The headset's 3D screen: each frame drawn once per eye, perspective draws
   // shifted (tev.vert); `strength` is the eyes' separation at infinity in
   // host NDC (0.03 ~ a 4 m screen's 6 cm). Off: one picture for both eyes.
-  void set_stereo(bool on, float strength) {
+  // `popout`: how far in front of the screen things may come, as a fraction
+  // of the separation at infinity.
+  // `depth`: the screen's plane moved into the scene (1: at the automatic
+  // focus, the nearest of the scene; more: everything further back).
+  void set_stereo(bool on, float strength, float popout = 0.25f, float depth = 1.0f) {
     stereo_on_ = on;
     stereo_strength_ = strength;
+    stereo_popout_ = popout;
+    stereo_depth_ = depth > 0.0f ? depth : 1.0f;
   }
   // The depth the 3D screen converges at (perspective w, chosen per frame).
   float stereo_focus() const { return stereo_focus_; }
@@ -221,6 +227,8 @@ class Renderer {
   // none), the vertex uniform last pushed for the draws, the focus.
   bool stereo_on_ = false;
   float stereo_strength_ = 0.02f;
+  float stereo_popout_ = 0.25f;
+  float stereo_depth_ = 1.0f;
   float stereo_focus_ = 0.0f;
   int eye_ = 0;
   float pushed_stereo_[4] = {};
