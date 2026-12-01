@@ -20,6 +20,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -127,6 +128,12 @@ class Renderer {
   void poll_xr_output() {
     if (xr_sink_) xr_deliver(false);
   }
+  // Specialised TEV shaders (the headset): each GX pixel configuration gets
+  // its own pipeline, built on a worker thread from tev.frag with its
+  // specialisation constants set; draws use the ubershader until it is ready.
+  // Off (the desktop): the ubershader only, as before.
+  void set_specialise(bool on) { specialise_ = on; }
+  u32 specialised_ready() const { return spec_ready_count_; }
   // The headset's 3D screen: each frame drawn once per eye, perspective draws
   // shifted (tev.vert); `strength` is the eyes' separation at infinity in
   // host NDC (0.03 ~ a 4 m screen's 6 cm). Off: one picture for both eyes.
@@ -169,6 +176,36 @@ class Renderer {
   };
 
   SDL_GPUGraphicsPipeline* tev_pipeline(gx::PipelineKey key);
+  SDL_GPUGraphicsPipeline* make_tev_pipeline(u32 key, SDL_GPUShader* fragment);
+  // Specialisation (set_specialise): the constants of tev.frag, in its
+  // constant_id order, plus the pipeline key.
+  static constexpr int kSpecCount = 75;
+  struct TevUid {
+    u32 v[kSpecCount];
+    u32 key;
+    bool operator==(const TevUid&) const = default;
+  };
+  struct SpecEntry {
+    TevUid uid;
+    SDL_GPUGraphicsPipeline* pipeline = nullptr;
+    SDL_GPUShader* shader = nullptr;
+    bool pending = true;
+  };
+  bool specialise_ = false;
+  u32 spec_ready_count_ = 0;
+  // This frame's answer per draw state (both eyes ask): 1 = not asked yet.
+  std::vector<SDL_GPUGraphicsPipeline*> spec_memo_;
+  std::unordered_map<u64, std::vector<SpecEntry>> spec_pipelines_;
+  std::mutex spec_mutex_;
+  std::condition_variable spec_cv_;
+  std::deque<TevUid> spec_queue_;
+  std::vector<SpecEntry> spec_done_;
+  std::thread spec_thread_;
+  bool spec_stop_ = false;
+  static u64 uid_hash(const TevUid& uid);
+  SDL_GPUGraphicsPipeline* specialised(gx::PipelineKey key, const gx::PixelUniforms& u);
+  void spec_worker();
+  void spec_collect();
   SDL_GPUGraphicsPipeline* clear_pipeline(bool color, bool alpha, bool depth);
   SDL_GPUSampler* sampler(u32 mode0, u32 mode1, bool native_lod);
   SDL_GPUShader* shader(const ShaderCode& code, bool fragment, u32 samplers, u32 uniforms);

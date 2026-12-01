@@ -131,8 +131,23 @@ std::unique_ptr<gx::Frame> FrameQueue::pop(int timeout_ms) {
 Renderer::Renderer() = default;
 
 Renderer::~Renderer() {
+  if (spec_thread_.joinable()) {
+    {
+      std::lock_guard lock(spec_mutex_);
+      spec_stop_ = true;
+    }
+    spec_cv_.notify_all();
+    spec_thread_.join();
+  }
   if (!device_) return;
   SDL_WaitForGPUIdle(device_);
+  spec_collect();
+  for (auto& [h, list] : spec_pipelines_) {
+    for (SpecEntry& e : list) {
+      if (e.pipeline) SDL_ReleaseGPUGraphicsPipeline(device_, e.pipeline);
+      if (e.shader) SDL_ReleaseGPUShader(device_, e.shader);
+    }
+  }
   for (auto& [h, t] : textures_) SDL_ReleaseGPUTexture(device_, t.texture);
   for (PooledTexture& t : texture_pool_) SDL_ReleaseGPUTexture(device_, t.texture);
   for (auto& [k, p] : tev_pipelines_) SDL_ReleaseGPUGraphicsPipeline(device_, p);
@@ -371,7 +386,140 @@ bool Renderer::resize_efb(u32 width) {
 
 SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key) {
   if (auto it = tev_pipelines_.find(key.bits); it != tev_pipelines_.end()) return it->second;
-  const u32 k = key.bits;
+  SDL_GPUGraphicsPipeline* pipeline = make_tev_pipeline(key.bits, field(key.bits, 22, 1) ? tev_fs_early_ : tev_fs_);
+  if (!pipeline) std::fprintf(stderr, "[video] pipeline %08X: %s\n", key.bits, SDL_GetError());
+  tev_pipelines_.emplace(key.bits, pipeline);
+  return pipeline;
+}
+
+// ---- Specialised TEV shaders ---------------------------------------------------------------------
+
+namespace {
+
+// tev.frag's SPIR-V with its specialisation constants' default values set:
+// OpDecorate <id> SpecId <n> names them, OpSpecConstant <type> <id> <value>
+// holds the value (the driver then treats them as constants).
+std::vector<u32> specialise_spirv(const u32* code, std::size_t words, const u32* values, int count) {
+  std::vector<u32> out(code, code + words);
+  std::unordered_map<u32, u32> id_to_spec;
+  for (std::size_t i = 5; i < out.size();) {
+    const u32 op = out[i] & 0xFFFF, len = out[i] >> 16;
+    if (len == 0) break;
+    if (op == 71 && len >= 4 && out[i + 2] == 1) id_to_spec[out[i + 1]] = out[i + 3];  // OpDecorate SpecId
+    i += len;
+  }
+  for (std::size_t i = 5; i < out.size();) {
+    const u32 op = out[i] & 0xFFFF, len = out[i] >> 16;
+    if (len == 0) break;
+    if (op == 50 && len == 4) {  // OpSpecConstant (32-bit)
+      if (auto it = id_to_spec.find(out[i + 2]); it != id_to_spec.end() && it->second < static_cast<u32>(count))
+        out[i + 3] = values[it->second];
+    }
+    i += len;
+  }
+  return out;
+}
+
+}  // namespace
+
+u64 Renderer::uid_hash(const TevUid& uid) {
+  u64 h = 1469598103934665603ull;
+  for (u32 x : uid.v) h = (h ^ x) * 1099511628211ull;
+  return (h ^ uid.key) * 1099511628211ull;
+}
+
+SDL_GPUGraphicsPipeline* Renderer::specialised(gx::PipelineKey key, const gx::PixelUniforms& u) {
+  TevUid uid{};
+  const u32 genmode = u.misc[0];
+  const u32 stages = field(genmode, 10, 4);  // stages - 1
+  uid.v[0] = 1;
+  uid.v[1] = genmode;
+  for (u32 i = 0; i < 16; ++i) {
+    if (i <= stages) {
+      uid.v[2 + i] = u.stages[i][0];
+      uid.v[18 + i] = u.stages[i][1];
+      uid.v[34 + i] = u.stages[i][2];
+    }
+  }
+  for (u32 i = 0; i < 4; ++i) uid.v[50 + i] = u.stages[i][3];
+  for (u32 i = 0; i < 8; ++i) {
+    if (i <= (stages >> 1)) uid.v[54 + i] = u.orders[i][0];
+    uid.v[62 + i] = u.orders[i][1];
+  }
+  uid.v[70] = u.misc[1];
+  uid.v[71] = u.misc[2] & (0xFu << 20);  // fog: function and projection
+  uid.v[72] = u.misc[3] & (1u << 10);    // fog range adjustment
+  uid.v[73] = u.misc2[0];
+  uid.v[74] = u.misc2[3];
+  uid.key = key.bits;
+
+  auto& list = spec_pipelines_[uid_hash(uid)];
+  for (SpecEntry& e : list)
+    if (e.uid == uid) return e.pending ? nullptr : e.pipeline;
+  SpecEntry entry;
+  entry.uid = uid;
+  list.push_back(entry);
+  {
+    std::lock_guard lock(spec_mutex_);
+    spec_queue_.push_back(uid);
+    if (!spec_thread_.joinable()) spec_thread_ = std::thread([this] { spec_worker(); });
+  }
+  spec_cv_.notify_one();
+  return nullptr;
+}
+
+void Renderer::spec_worker() {
+  for (;;) {
+    TevUid uid;
+    {
+      std::unique_lock lock(spec_mutex_);
+      spec_cv_.wait(lock, [this] { return spec_stop_ || !spec_queue_.empty(); });
+      if (spec_stop_) return;
+      uid = spec_queue_.front();
+      spec_queue_.pop_front();
+    }
+    const bool early = field(uid.key, 22, 1);
+    const ShaderCode base = early ? OPENGP_SHADER(kTevFragEarly) : OPENGP_SHADER(kTevFrag);
+    const std::vector<u32> spirv = specialise_spirv(base.spirv, base.spirv_size / 4, uid.v, kSpecCount);
+    SDL_GPUShaderCreateInfo info{};
+    info.code = reinterpret_cast<const Uint8*>(spirv.data());
+    info.code_size = spirv.size() * 4;
+    info.entrypoint = "main";
+    info.format = SDL_GPU_SHADERFORMAT_SPIRV;
+    info.stage = SDL_GPU_SHADERSTAGE_FRAGMENT;
+    info.num_samplers = 8;
+    info.num_uniform_buffers = 2;
+    SpecEntry done;
+    done.uid = uid;
+    done.pending = false;
+    done.shader = SDL_CreateGPUShader(device_, &info);
+    if (done.shader) done.pipeline = make_tev_pipeline(uid.key, done.shader);
+    if (!done.pipeline) std::fprintf(stderr, "[video] specialised pipeline failed: %s\n", SDL_GetError());
+    std::lock_guard lock(spec_mutex_);
+    spec_done_.push_back(done);
+  }
+}
+
+void Renderer::spec_collect() {
+  std::vector<SpecEntry> done;
+  {
+    std::lock_guard lock(spec_mutex_);
+    done.swap(spec_done_);
+  }
+  for (SpecEntry& d : done) {
+    auto it = spec_pipelines_.find(uid_hash(d.uid));
+    if (it == spec_pipelines_.end()) continue;
+    for (SpecEntry& e : it->second) {
+      if (e.uid == d.uid) {
+        e = d;
+        if (e.pipeline) ++spec_ready_count_;
+        break;
+      }
+    }
+  }
+}
+
+SDL_GPUGraphicsPipeline* Renderer::make_tev_pipeline(u32 k, SDL_GPUShader* fragment) {
 
   SDL_GPUVertexBufferDescription vb{0, sizeof(gx::Vertex), SDL_GPU_VERTEXINPUTRATE_VERTEX, 0};
   SDL_GPUVertexAttribute attrs[11];
@@ -397,7 +545,7 @@ SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key) {
 
   SDL_GPUGraphicsPipelineCreateInfo p{};
   p.vertex_shader = tev_vs_;
-  p.fragment_shader = field(k, 22, 1) ? tev_fs_early_ : tev_fs_;
+  p.fragment_shader = fragment;
   p.vertex_input_state = {&vb, 1, attrs, 11};
   p.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
   p.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
@@ -410,10 +558,7 @@ SDL_GPUGraphicsPipeline* Renderer::tev_pipeline(gx::PipelineKey key) {
   p.target_info.num_color_targets = 1;
   p.target_info.depth_stencil_format = kDepthFormat;
   p.target_info.has_depth_stencil_target = true;
-  SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &p);
-  if (!pipeline) std::fprintf(stderr, "[video] pipeline %08X: %s\n", k, SDL_GetError());
-  tev_pipelines_.emplace(key.bits, pipeline);
-  return pipeline;
+  return SDL_CreateGPUGraphicsPipeline(device_, &p);
 }
 
 SDL_GPUGraphicsPipeline* Renderer::clear_pipeline(bool color, bool alpha, bool depth) {
@@ -610,7 +755,13 @@ void Renderer::end_pass() {
 
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   const gx::DrawState& s = f.states[d.state];
-  SDL_GPUGraphicsPipeline* pipeline = tev_pipeline(s.pipeline);
+  SDL_GPUGraphicsPipeline* pipeline = nullptr;
+  if (specialise_ && !msl_ && d.state < spec_memo_.size()) {
+    SDL_GPUGraphicsPipeline*& memo = spec_memo_[d.state];
+    if (memo == reinterpret_cast<SDL_GPUGraphicsPipeline*>(1)) memo = specialised(s.pipeline, f.uniforms[s.uniforms]);
+    pipeline = memo;
+  }
+  if (!pipeline) pipeline = tev_pipeline(s.pipeline);
   if (!pipeline) return;
   if (pipeline != bound_pipeline_) {
     SDL_BindGPUGraphicsPipeline(pass_, pipeline);
@@ -1100,6 +1251,10 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   }
   failed_frames_ = 0;
   cmd_ = cmd;
+  if (specialise_) {
+    spec_collect();
+    spec_memo_.assign(f.states.size(), reinterpret_cast<SDL_GPUGraphicsPipeline*>(1));
+  }
 
   // The headset's 3D screen: the frame's commands are played once per eye
   // (the EFB copies too, so effects stay per eye), each eye's XFB presented

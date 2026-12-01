@@ -53,6 +53,198 @@ layout(std140, set = 3, binding = 1) uniform HostBlock {
   vec4 host;  // x: EFB scale (host pixels per EFB pixel), y: widescreen side (EFB pixels)
 };
 
+// ---- Specialisation (the headset; video::Renderer, TevUid) ----
+// The configuration the uniforms below carry (stages, orders, genmode, alpha
+// test, fog, logic op) as specialisation constants: with SC_ON = 1 the driver
+// folds them and the loops unroll into the draw's own shader, far cheaper than
+// interpreting them per pixel. The renderer patches their values into the
+// SPIR-V (no other change: the arithmetic is the same). SC_ON = 0: as before.
+layout(constant_id = 0) const uint SC_ON = 0u;
+layout(constant_id = 1) const uint SC_GENMODE = 0u;
+layout(constant_id = 2) const uint SC_CC0 = 0u;
+layout(constant_id = 3) const uint SC_CC1 = 0u;
+layout(constant_id = 4) const uint SC_CC2 = 0u;
+layout(constant_id = 5) const uint SC_CC3 = 0u;
+layout(constant_id = 6) const uint SC_CC4 = 0u;
+layout(constant_id = 7) const uint SC_CC5 = 0u;
+layout(constant_id = 8) const uint SC_CC6 = 0u;
+layout(constant_id = 9) const uint SC_CC7 = 0u;
+layout(constant_id = 10) const uint SC_CC8 = 0u;
+layout(constant_id = 11) const uint SC_CC9 = 0u;
+layout(constant_id = 12) const uint SC_CC10 = 0u;
+layout(constant_id = 13) const uint SC_CC11 = 0u;
+layout(constant_id = 14) const uint SC_CC12 = 0u;
+layout(constant_id = 15) const uint SC_CC13 = 0u;
+layout(constant_id = 16) const uint SC_CC14 = 0u;
+layout(constant_id = 17) const uint SC_CC15 = 0u;
+layout(constant_id = 18) const uint SC_AC0 = 0u;
+layout(constant_id = 19) const uint SC_AC1 = 0u;
+layout(constant_id = 20) const uint SC_AC2 = 0u;
+layout(constant_id = 21) const uint SC_AC3 = 0u;
+layout(constant_id = 22) const uint SC_AC4 = 0u;
+layout(constant_id = 23) const uint SC_AC5 = 0u;
+layout(constant_id = 24) const uint SC_AC6 = 0u;
+layout(constant_id = 25) const uint SC_AC7 = 0u;
+layout(constant_id = 26) const uint SC_AC8 = 0u;
+layout(constant_id = 27) const uint SC_AC9 = 0u;
+layout(constant_id = 28) const uint SC_AC10 = 0u;
+layout(constant_id = 29) const uint SC_AC11 = 0u;
+layout(constant_id = 30) const uint SC_AC12 = 0u;
+layout(constant_id = 31) const uint SC_AC13 = 0u;
+layout(constant_id = 32) const uint SC_AC14 = 0u;
+layout(constant_id = 33) const uint SC_AC15 = 0u;
+layout(constant_id = 34) const uint SC_IND0 = 0u;
+layout(constant_id = 35) const uint SC_IND1 = 0u;
+layout(constant_id = 36) const uint SC_IND2 = 0u;
+layout(constant_id = 37) const uint SC_IND3 = 0u;
+layout(constant_id = 38) const uint SC_IND4 = 0u;
+layout(constant_id = 39) const uint SC_IND5 = 0u;
+layout(constant_id = 40) const uint SC_IND6 = 0u;
+layout(constant_id = 41) const uint SC_IND7 = 0u;
+layout(constant_id = 42) const uint SC_IND8 = 0u;
+layout(constant_id = 43) const uint SC_IND9 = 0u;
+layout(constant_id = 44) const uint SC_IND10 = 0u;
+layout(constant_id = 45) const uint SC_IND11 = 0u;
+layout(constant_id = 46) const uint SC_IND12 = 0u;
+layout(constant_id = 47) const uint SC_IND13 = 0u;
+layout(constant_id = 48) const uint SC_IND14 = 0u;
+layout(constant_id = 49) const uint SC_IND15 = 0u;
+layout(constant_id = 50) const uint SC_IREF0 = 0u;
+layout(constant_id = 51) const uint SC_IREF1 = 0u;
+layout(constant_id = 52) const uint SC_IREF2 = 0u;
+layout(constant_id = 53) const uint SC_IREF3 = 0u;
+layout(constant_id = 54) const uint SC_ORDX0 = 0u;
+layout(constant_id = 55) const uint SC_ORDX1 = 0u;
+layout(constant_id = 56) const uint SC_ORDX2 = 0u;
+layout(constant_id = 57) const uint SC_ORDX3 = 0u;
+layout(constant_id = 58) const uint SC_ORDX4 = 0u;
+layout(constant_id = 59) const uint SC_ORDX5 = 0u;
+layout(constant_id = 60) const uint SC_ORDX6 = 0u;
+layout(constant_id = 61) const uint SC_ORDX7 = 0u;
+layout(constant_id = 62) const uint SC_ORDY0 = 0u;
+layout(constant_id = 63) const uint SC_ORDY1 = 0u;
+layout(constant_id = 64) const uint SC_ORDY2 = 0u;
+layout(constant_id = 65) const uint SC_ORDY3 = 0u;
+layout(constant_id = 66) const uint SC_ORDY4 = 0u;
+layout(constant_id = 67) const uint SC_ORDY5 = 0u;
+layout(constant_id = 68) const uint SC_ORDY6 = 0u;
+layout(constant_id = 69) const uint SC_ORDY7 = 0u;
+layout(constant_id = 70) const uint SC_ALPHA_TEST = 0u;
+layout(constant_id = 71) const uint SC_FOG3 = 0u;
+layout(constant_id = 72) const uint SC_FOGRANGE = 0u;
+layout(constant_id = 73) const uint SC_DSTALPHA = 0u;
+layout(constant_id = 74) const uint SC_LOGIC = 0u;
+uint stage_cc(uint i) {
+  if (SC_ON == 0u) return stages[i].x;
+  switch (i) {
+    case 0u: return SC_CC0;
+    case 1u: return SC_CC1;
+    case 2u: return SC_CC2;
+    case 3u: return SC_CC3;
+    case 4u: return SC_CC4;
+    case 5u: return SC_CC5;
+    case 6u: return SC_CC6;
+    case 7u: return SC_CC7;
+    case 8u: return SC_CC8;
+    case 9u: return SC_CC9;
+    case 10u: return SC_CC10;
+    case 11u: return SC_CC11;
+    case 12u: return SC_CC12;
+    case 13u: return SC_CC13;
+    case 14u: return SC_CC14;
+    case 15u: return SC_CC15;
+    default: return 0u;
+  }
+}
+uint stage_ac(uint i) {
+  if (SC_ON == 0u) return stages[i].y;
+  switch (i) {
+    case 0u: return SC_AC0;
+    case 1u: return SC_AC1;
+    case 2u: return SC_AC2;
+    case 3u: return SC_AC3;
+    case 4u: return SC_AC4;
+    case 5u: return SC_AC5;
+    case 6u: return SC_AC6;
+    case 7u: return SC_AC7;
+    case 8u: return SC_AC8;
+    case 9u: return SC_AC9;
+    case 10u: return SC_AC10;
+    case 11u: return SC_AC11;
+    case 12u: return SC_AC12;
+    case 13u: return SC_AC13;
+    case 14u: return SC_AC14;
+    case 15u: return SC_AC15;
+    default: return 0u;
+  }
+}
+uint stage_ind(uint i) {
+  if (SC_ON == 0u) return stages[i].z;
+  switch (i) {
+    case 0u: return SC_IND0;
+    case 1u: return SC_IND1;
+    case 2u: return SC_IND2;
+    case 3u: return SC_IND3;
+    case 4u: return SC_IND4;
+    case 5u: return SC_IND5;
+    case 6u: return SC_IND6;
+    case 7u: return SC_IND7;
+    case 8u: return SC_IND8;
+    case 9u: return SC_IND9;
+    case 10u: return SC_IND10;
+    case 11u: return SC_IND11;
+    case 12u: return SC_IND12;
+    case 13u: return SC_IND13;
+    case 14u: return SC_IND14;
+    case 15u: return SC_IND15;
+    default: return 0u;
+  }
+}
+uint stage_iref(uint i) {
+  if (SC_ON == 0u) return stages[i].w;
+  switch (i) {
+    case 0u: return SC_IREF0;
+    case 1u: return SC_IREF1;
+    case 2u: return SC_IREF2;
+    case 3u: return SC_IREF3;
+    default: return 0u;
+  }
+}
+uint order_x(uint i) {
+  if (SC_ON == 0u) return orders[i].x;
+  switch (i) {
+    case 0u: return SC_ORDX0;
+    case 1u: return SC_ORDX1;
+    case 2u: return SC_ORDX2;
+    case 3u: return SC_ORDX3;
+    case 4u: return SC_ORDX4;
+    case 5u: return SC_ORDX5;
+    case 6u: return SC_ORDX6;
+    case 7u: return SC_ORDX7;
+    default: return 0u;
+  }
+}
+uint order_y(uint i) {
+  if (SC_ON == 0u) return orders[i].y;
+  switch (i) {
+    case 0u: return SC_ORDY0;
+    case 1u: return SC_ORDY1;
+    case 2u: return SC_ORDY2;
+    case 3u: return SC_ORDY3;
+    case 4u: return SC_ORDY4;
+    case 5u: return SC_ORDY5;
+    case 6u: return SC_ORDY6;
+    case 7u: return SC_ORDY7;
+    default: return 0u;
+  }
+}
+uint misc_genmode() { return SC_ON != 0u ? SC_GENMODE : misc.x; }
+uint misc_alpha_test() { return SC_ON != 0u ? SC_ALPHA_TEST : misc.y; }
+uint misc_fog3() { return SC_ON != 0u ? SC_FOG3 : misc.z; }
+uint misc_fogrange() { return SC_ON != 0u ? SC_FOGRANGE : misc.w; }
+uint misc2_dst_alpha() { return SC_ON != 0u ? SC_DSTALPHA : misc2.x; }
+uint misc2_logic() { return SC_ON != 0u ? SC_LOGIC : misc2.w; }
+
 // Per-pixel TEV state.
 ivec4 g_reg[4];
 ivec4 g_tex;
@@ -84,7 +276,7 @@ ivec4 sample_tex(uint map, ivec2 uv) {
 
 // Colour channel swap table `s`.
 ivec4 swizzle(uint s, ivec4 c) {
-  uint a = orders[s * 2u].y, b = orders[s * 2u + 1u].y;
+  uint a = order_y(s * 2u), b = order_y(s * 2u + 1u);
   return ivec4(c[bitfieldExtract(a, 0, 2)], c[bitfieldExtract(a, 2, 2)], c[bitfieldExtract(b, 0, 2)],
                c[bitfieldExtract(b, 2, 2)]);
 }
@@ -177,7 +369,7 @@ bool alpha_compare(int a, int b, uint mode) {
 }
 
 void main() {
-  uint genmode = misc.x;
+  uint genmode = misc_genmode();
   uint num_stages = bitfieldExtract(genmode, 10, 4);  // stages - 1
   uint num_texgens = bitfieldExtract(genmode, 0, 4);
 
@@ -197,16 +389,16 @@ void main() {
   }
 
   for (uint stage = 0u; stage <= num_stages; ++stage) {
-    uint cc = stages[stage].x;
-    uint ac = stages[stage].y;
-    uint order = orders[stage >> 1].x;
+    uint cc = stage_cc(stage);
+    uint ac = stage_ac(stage);
+    uint order = order_x(stage >> 1);
     if ((stage & 1u) == 1u) order >>= 12;
 
     // ---- Texturing (with indirect coordinates) ----
     if (num_texgens != 0u) {
       uint tc = bitfieldExtract(order, 3, 3);
       ivec2 fixed_uv = uv[tc < num_texgens ? tc : 0u];
-      uint tevind = stages[stage].z;
+      uint tevind = stage_ind(stage);
       if (tevind != 0u) {
         uint bt = bitfieldExtract(tevind, 0, 2);
         uint fmt = bitfieldExtract(tevind, 2, 2);
@@ -215,7 +407,7 @@ void main() {
         uint matrix_index = bitfieldExtract(tevind, 9, 2);
         uint matrix_id = bitfieldExtract(tevind, 11, 2);
         ivec2 indtevtrans = ivec2(0);
-        uint iref = stages[bt].w;
+        uint iref = stage_iref(bt);
         if (iref != 0u) {
           uint itc = bitfieldExtract(iref, 0, 3);
           ivec2 iuv = uv[itc < num_texgens ? itc : 0u];
@@ -283,7 +475,7 @@ void main() {
     } else {
       g_ras = ivec4(0);
     }
-    uint ksel = orders[stage >> 1].y;
+    uint ksel = order_y(stage >> 1);
     uint kc = (stage & 1u) == 0u ? bitfieldExtract(ksel, 4, 5) : bitfieldExtract(ksel, 14, 5);
     uint ka = (stage & 1u) == 0u ? bitfieldExtract(ksel, 9, 5) : bitfieldExtract(ksel, 19, 5);
     g_konst = ivec4(konst[kc].rgb, konst[ka].a);
@@ -337,12 +529,12 @@ void main() {
   }
 
   ivec4 result;
-  result.rgb = g_reg[bitfieldExtract(stages[num_stages].x, 22, 2)].rgb;
-  result.a = g_reg[bitfieldExtract(stages[num_stages].y, 22, 2)].a;
+  result.rgb = g_reg[bitfieldExtract(stage_cc(num_stages), 22, 2)].rgb;
+  result.a = g_reg[bitfieldExtract(stage_ac(num_stages), 22, 2)].a;
   result &= 255;
 
   // ---- Alpha test ----
-  uint at = misc.y;
+  uint at = misc_alpha_test();
   if (at != 0u) {
     bool c0 = alpha_compare(result.a, alpha_ref.x, bitfieldExtract(at, 16, 3));
     bool c1 = alpha_compare(result.a, alpha_ref.y, bitfieldExtract(at, 19, 3));
@@ -359,7 +551,7 @@ void main() {
   if (result.a == 1) result.a = 0;
 
   // ---- Fog ----
-  uint fog_param3 = misc.z;
+  uint fog_param3 = misc_fog3();
   uint fog_fn = bitfieldExtract(fog_param3, 21, 3);
   if (fog_fn != 0u) {
     int zcoord = clamp(int(gl_FragCoord.z * 16777216.0), 0, 0xFFFFFF);
@@ -369,7 +561,7 @@ void main() {
     } else {
       ze = fog_f.x * float(zcoord) / 16777216.0;  // orthographic
     }
-    if (bitfieldExtract(misc.w, 10, 1) != 0u) {  // range adjustment
+    if (bitfieldExtract(misc_fogrange(), 10, 1) != 0u) {  // range adjustment
       float offset = (2.0 * ((gl_FragCoord.x / host.x - host.y) / fog_f.w)) - 1.0 - fog_f.z;
       float findex = clamp(9.0 - abs(offset) * 9.0, 0.0, 9.0);
       uint lo = uint(findex), hi = lo + 1u;
@@ -389,7 +581,7 @@ void main() {
   }
 
   // ---- Logic ops (approximated; only the ones that ignore the framebuffer) ----
-  uint logic = misc2.w;
+  uint logic = misc2_logic();
   if ((logic & 16u) != 0u) {
     switch (logic & 15u) {
       case 0u: result = ivec4(0); break;              // clear
@@ -400,6 +592,6 @@ void main() {
   }
 
   out_color.rgb = vec3(result.rgb) / 255.0;
-  uint dst_alpha = misc2.x;
+  uint dst_alpha = misc2_dst_alpha();
   out_color.a = dst_alpha != 0u ? float(bitfieldExtract(dst_alpha, 0, 8)) / 255.0 : float(result.a) / 255.0;
 }

@@ -797,7 +797,11 @@ int run(const Game& game, int argc, char** argv) {
     // Meta Quest: the frames go to the headset's giant screen
     // (android/app/src/main/cpp/xr_layer.cpp), not to the window.
     xr = opengp_xr_active(&xr_width, &xr_height);
-    if (xr) renderer.set_xr_output(opengp_xr_frame, xr_width, xr_height);
+    if (xr) {
+      renderer.set_xr_output(opengp_xr_frame, xr_width, xr_height);
+      // The Quest's GPU: a shader per GX configuration, not the ubershader.
+      if (!std::getenv("OPENGP_UBERSHADER")) renderer.set_specialise(true);
+    }
 #endif
     if (!renderer.init(xr ? nullptr : window, internal_scale(settings.internal_resolution, 0), &error)) {
       return start_failed("The game cannot draw: " + error +
@@ -1161,11 +1165,12 @@ int run(const Game& game, int argc, char** argv) {
           next_memory_log = std::chrono::steady_clock::now() + std::chrono::seconds(5);
           std::fprintf(stderr,
                        "[memory] textures %u (%.1f MB), pooled %u (%.1f MB), pipelines %u; frame: %zu draws, %zu clears, "
-                       "%zu copies, %zu readbacks, %zu vertices, scale %u, render %.1f ms\n",
+                       "%zu copies, %zu readbacks, %zu vertices, scale %u, render %.1f ms, specialised %u\n",
                        renderer.live_textures(), renderer.live_texture_bytes() / 1048576.0,
                        renderer.pooled_textures(), renderer.pooled_texture_bytes() / 1048576.0,
                        renderer.live_pipelines(), frame->draws.size(), frame->clears.size(), frame->copies.size(),
-                       frame->readbacks.size(), frame->vertices.size(), renderer.scale(), render_ns / 1e6);
+                       frame->readbacks.size(), frame->vertices.size(), renderer.scale(), render_ns / 1e6,
+                       renderer.specialised_ready());
         }
 #endif
         last_present = std::chrono::steady_clock::now();
