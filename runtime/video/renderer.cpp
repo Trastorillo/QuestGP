@@ -770,7 +770,7 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   SDL_Rect scissor{s.scissor[0] * static_cast<int>(scale_), s.scissor[1] * static_cast<int>(scale_),
                    s.scissor[2] * static_cast<int>(scale_), s.scissor[3] * static_cast<int>(scale_)};
   SDL_SetGPUScissor(pass_, &scissor);
-  push_stereo(d.perspective);
+  push_stereo(d);
 
   SDL_GPUTextureSamplerBinding bindings[8];
   for (u32 i = 0; i < 8; ++i) {
@@ -789,10 +789,17 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   SDL_DrawGPUIndexedPrimitives(pass_, d.index_count, 1, d.first_index, 0, 0);
 }
 
-void Renderer::push_stereo(bool perspective) {
-  const bool on = eye_ != 0 && perspective && stereo_focus_ > 0.0f;
-  const float u[4] = {on ? 0.5f * static_cast<float>(eye_) * stereo_strength_ : 0.0f, on ? stereo_focus_ / stereo_depth_ : 0.0f,
-                      on ? 1.0f : 0.0f, on ? stereo_popout_ : 0.0f};
+void Renderer::push_stereo(const gx::DrawCmd& d) {
+  const bool on = eye_ != 0 && d.perspective && stereo_plane_ > 0.0f;
+  const bool camera = d.perspective && camera_back_ != 0.0f;
+  const float u[8] = {on ? 0.5f * static_cast<float>(eye_) * stereo_.strength : 0.0f,
+                      on ? stereo_plane_ : 0.0f,
+                      on ? 1.0f : 0.0f,
+                      on ? stereo_cap_ : 0.0f,
+                      camera ? d.camera_back[0] * camera_back_ : 0.0f,
+                      camera ? d.camera_back[1] * camera_back_ : 0.0f,
+                      camera ? d.camera_back[2] * camera_back_ : 0.0f,
+                      camera ? d.camera_back[3] * camera_back_ : 0.0f};
   if (stereo_pushed_ && std::memcmp(u, pushed_stereo_, sizeof(u)) == 0) return;
   SDL_PushGPUVertexUniformData(cmd_, 0, u, sizeof(u));
   std::memcpy(pushed_stereo_, u, sizeof(u));
@@ -1026,7 +1033,7 @@ u64 Renderer::redraw(u64 at_ns) {
   if (!cmd) return 0;
   const auto xfb = last_xfb_ ? textures_.find(last_xfb_) : textures_.end();
   const Texture* right = xfb != textures_.end() && xfb->second.texture ? &xfb->second : nullptr;
-  if (xr_sink_ && last_stereo_ && stereo_on_ && right && xr_left_xfb_) {
+  if (xr_sink_ && last_stereo_ && stereo_.on && right && xr_left_xfb_) {
     // Both eyes again (the menu over a paused game).
     const Texture left{xr_left_xfb_, xr_left_w_, xr_left_h_};
     present(cmd, &left, last_aspect_, -1, false);
@@ -1263,8 +1270,23 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   // eyes: drawn once, as the flat screen.
   bool any_perspective = false;
   for (const gx::DrawCmd& d : f.draws) any_perspective |= d.perspective;
-  const bool stereo = xr_sink_ && stereo_on_ && present_xfb && f.xfb && any_perspective;
-  if (stereo) choose_focus(f);
+  const bool stereo = xr_sink_ && stereo_.on && present_xfb && f.xfb && any_perspective;
+  const bool camera = xr_sink_ && stereo_.camera != 1.0f && any_perspective;
+  if (stereo || camera) choose_focus(f);
+  // The camera moved back so that what it looks at (the focus: the kart) is
+  // `camera` times as far; the screen's plane where the kart then is, moved
+  // so that the kart comes out to the world scale's distance (its disparity:
+  // s (1 - f / w) = -kart_disparity at w = the kart), then pushed back by
+  // `depth`; the pop-out cap lets the kart come that far.
+  camera_back_ = camera && stereo_focus_ > 0.0f ? (stereo_.camera - 1.0f) * stereo_focus_ : 0.0f;
+  if (stereo && stereo_focus_ > 0.0f && stereo_.strength > 0.0f) {
+    const float kart = stereo_focus_ + camera_back_;
+    const float pop = stereo_.kart_disparity / stereo_.strength;
+    stereo_plane_ = kart * (1.0f + pop) / std::max(stereo_.depth, 0.1f);
+    stereo_cap_ = std::max(stereo_.popout, pop * 1.2f);
+  } else {
+    stereo_plane_ = 0.0f;
+  }
   const int passes = stereo ? 2 : 1;
   auto xfb = textures_.end();
   for (int pass = 0; pass < passes; ++pass) {

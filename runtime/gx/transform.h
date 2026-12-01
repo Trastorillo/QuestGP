@@ -51,6 +51,8 @@ class XfUnit {
   float viewport_farz() const { return f(XF_VIEWPORT + 5); }
   u32 num_texgens() const { return reg(XF_NUM_TEXGENS) & 0xF; }
   bool perspective() const { return reg(XF_PROJECTION + 6) == 0; }
+  // The projection's six parameters as prepare() decoded them.
+  const float* projection() const { return proj_; }
 
   // Decodes the registers for the next draws (cheap if nothing changed).
   void prepare();

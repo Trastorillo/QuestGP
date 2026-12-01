@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "app/menu.h"
+#include "app/xr_view.h"
 
 #include <SDL3/SDL.h>
 #include <imgui.h>
@@ -36,7 +37,8 @@ constexpr float kNoticeIn = 0.15f, kNoticeOut = 0.2f;  // seconds
 
 constexpr float kFadeIn = 0.15f;  // the menu's, seconds
 
-const char* const kPageNames[] = {"Game", "Video", "Sound", "Controls", "Camera", "Linked cabinets", "Performance"};
+const char* const kPageNames[] = {"Game", "Video", "Sound", "Controls", "Camera", "Linked cabinets", "Performance",
+                                  "Realidad virtual"};
 
 // The keyboard keys bound to pause ("P / Pause"; with `first`, "P"), or ""
 // if none.
@@ -456,6 +458,7 @@ void Menu::draw_settings(MenuModel& m) {
       if (step != 0 && confirm_ == Confirm::None) {
         int page = (static_cast<int>(page_) + step + kPageCount) % kPageCount;
         if (!m.input && page == static_cast<int>(Page::Controls)) page = (page + step + kPageCount) % kPageCount;
+        if (!m.vr && page == static_cast<int>(Page::VR)) page = (page + step + kPageCount) % kPageCount;
         set_page(static_cast<Page>(page), m, true);
       }
     }
@@ -476,6 +479,7 @@ void Menu::draw_settings(MenuModel& m) {
     for (int i = 0; i < kPageCount; ++i) {
       if (i == static_cast<int>(Page::Controls) && !m.input) continue;
       if (i == static_cast<int>(Page::Profiler) && !m.toggle_overlay) continue;
+      if (i == static_cast<int>(Page::VR) && !m.vr) continue;
       if (w::nav_item(kPageNames[i], static_cast<int>(page_) == i)) set_page(static_cast<Page>(i), m, GImGui->NavCursorVisible);
     }
     ImGui::PopStyleVar();
@@ -559,6 +563,9 @@ void Menu::draw_page(MenuModel& m) {
     case Page::Link: page_link(m); break;
     case Page::Profiler:
       if (m.toggle_overlay) page_profiler(m);
+      break;
+    case Page::VR:
+      if (m.vr) page_vr(m);
       break;
   }
 }
@@ -646,6 +653,40 @@ void Menu::page_video(MenuModel& m) {
   w::row_toggle({"VSync", "Lock the frame rate to your monitor. May cause input delay and screen tearing."}, &s.vsync);
   w::row_toggle({"Frame pacing (experimental)", "Syncs frame times to those of the original cabinet: smoother with FreeSync or G-Sync, but adds a slight delay."}, &s.even_pacing);
   w::row_text({"Renderer", ""}, m.video_info.c_str());
+}
+
+void Menu::page_vr(MenuModel& m) {
+  OpengpXrView& v = *m.vr;
+  static const std::vector<std::string> kModes = {"Pantalla plana", "Pantalla 3D", "Inmersivo (pronto)"};
+  int mode = std::clamp(v.mode, 0, 2);
+  if (w::row_choice({"Modo", "Inmersivo todav\xC3\xAD" "a no est\xC3\xA1: se ve como la pantalla 3D."}, &mode, kModes)) v.mode = mode;
+  take_focus();
+
+  w::section("C\xC3\xA1mara y mundo");
+  w::row_slider({"Distancia de la c\xC3\xA1mara", "La c\xC3\xA1mara del juego m\xC3\xA1s lejos del kart: el kart m\xC3\xA1s peque\xC3\xB1o y m\xC3\xA1s pista a la vista."},
+                &v.camera, 1.0f, 3.0f, 0.05f, "%.2f\xC3\x97");
+  float scale = v.world_scale * 100.0f;
+  if (w::row_slider({"Escala del mundo", "El tama\xC3\xB1o aparente del kart: 100 % como en la pantalla; menos, una maqueta m\xC3\xA1s cerca de ti. Grip derecho + stick arriba/abajo."},
+                    &scale, 25.0f, 100.0f, 5.0f, "%.0f %%"))
+    v.world_scale = scale / 100.0f;
+
+  w::section("3D");
+  float effect = v.effect * 1000.0f;
+  if (w::row_slider({"Efecto 3D", "Cu\xC3\xA1nta profundidad tiene la escena (separaci\xC3\xB3n de los ojos)."}, &effect, 0.0f, 35.0f, 1.0f, "%.0f"))
+    v.effect = effect / 1000.0f;
+  w::row_slider({"Profundidad", "La escena m\xC3\xA1s al fondo, detr\xC3\xA1s de la pantalla. Grip derecho + stick izquierda/derecha."},
+                &v.depth, 0.5f, 5.0f, 0.1f, "%.1f");
+
+  w::section("Pantalla");
+  w::row_slider({"Tama\xC3\xB1o", "El ancho de la pantalla gigante."}, &v.screen_width, 1.0f, 15.0f, 0.25f, "%.2f m");
+  w::row_slider({"Distancia", "A qu\xC3\xA9 distancia est\xC3\xA1 de ti."}, &v.screen_distance, 1.0f, 15.0f, 0.25f, "%.2f m");
+  static const std::vector<std::string> kRates = {"72 Hz", "80 Hz", "90 Hz", "120 Hz"};
+  static constexpr float kRateValues[] = {72.0f, 80.0f, 90.0f, 120.0f};
+  int rate = 2;
+  for (int i = 0; i < 4; ++i)
+    if (std::fabs(v.refresh - kRateValues[i]) < 1.0f) rate = i;
+  if (w::row_choice({"Frecuencia del visor", "El juego va a 60: 120 Hz es lo m\xC3\xA1s suave, 90 gasta menos."}, &rate, kRates))
+    v.refresh = kRateValues[rate];
 }
 
 void Menu::page_sound(MenuModel& m) {

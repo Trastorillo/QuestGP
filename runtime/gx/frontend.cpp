@@ -996,15 +996,28 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   }
   efb_changed();
 
+  // The camera moved back by one unit along its view (perspective only):
+  // view z - 1, so the GX clip position changes by -proj[1], -proj[3],
+  // -proj[4] and w by 1; through the viewport mapping (Viewport::apply), the
+  // host clip position by `back`.
+  float back[4] = {0, 0, 0, 0};
+  if (xf_.perspective()) {
+    const float* p = xf_.projection();
+    back[0] = (-p[1] * vp.wd + vp.x0) * (2.0f / vp.efb_width) - 1.0f;
+    back[1] = 1.0f - (-p[3] * vp.ht + vp.y0) * (2.0f / kEfbHeight);
+    back[2] = (-p[4] * (1.0f - 1e-7f) * vp.zrange + vp.farz) * (1.0f / 16777216.0f);
+    back[3] = 1.0f;
+  }
   // Extend the previous draw if nothing else happened in between.
   if (!f.commands.empty() && f.commands.back().type == Command::Type::Draw) {
     DrawCmd& last = f.draws[f.commands.back().index];
-    if (last.state == state && last.first_index + last.index_count == first && last.perspective == xf_.perspective()) {
+    if (last.state == state && last.first_index + last.index_count == first && last.perspective == xf_.perspective() &&
+        std::memcmp(last.camera_back, back, sizeof(back)) == 0) {
       last.index_count += added;
       return;
     }
   }
-  f.draws.push_back({state, first, added, xf_.perspective()});
+  f.draws.push_back({state, first, added, xf_.perspective(), {back[0], back[1], back[2], back[3]}});
   f.commands.push_back({Command::Type::Draw, static_cast<u32>(f.draws.size() - 1)});
 }
 

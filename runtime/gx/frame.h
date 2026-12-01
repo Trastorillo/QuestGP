@@ -115,6 +115,10 @@ struct DrawCmd {
   u32 state;  // index into Frame::states
   u32 first_index, index_count;
   bool perspective = false;  // drawn with a perspective projection (the headset's 3D shifts only these)
+  // Perspective draws: how the host clip position moves when the camera
+  // moves back one unit along its view (the headset's camera distance).
+  float camera_back[4] = {};
+  bool operator==(const DrawCmd&) const = default;
 };
 
 // Clears a rectangle of the EFB (after a copy with the clear bit set).

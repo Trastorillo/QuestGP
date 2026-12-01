@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "app/launcher.h"
+#include "app/xr_view.h"
 
 #include <algorithm>
 #include <atomic>
@@ -61,7 +62,7 @@
 // android/app/src/main/cpp/xr_layer.cpp
 extern "C" bool opengp_xr_active(unsigned* width, unsigned* height);
 extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo);
-extern "C" bool opengp_xr_stereo(float* strength, float* popout, float* depth);
+
 extern "C" void opengp_xr_set_menu(bool open);
 #endif
 
@@ -942,6 +943,10 @@ int run(const Game& game, int argc, char** argv) {
     auto next_link_check = next_status;
     std::optional<std::chrono::steady_clock::time_point> link_lost;  // when the game stopped with a link error
     MenuModel model;
+#ifdef __ANDROID__
+    static OpengpXrView vr_view{};
+    if (xr) model.vr = &vr_view;
+#endif
     model.title = game.title;
     model.settings = &settings;
     model.cards = &machine.cards();
@@ -996,10 +1001,27 @@ int run(const Game& game, int argc, char** argv) {
 #endif
       }
 #ifdef __ANDROID__
+      // The headset's view: what the VR page changed goes to the layer
+      // (which saves it), then what is in effect (with the grip shortcuts')
+      // to the page and the renderer.
       if (xr) {
-        float strength = 0.0f, popout = 0.0f, depth = 1.0f;
-        const bool stereo = opengp_xr_stereo(&strength, &popout, &depth);
-        renderer.set_stereo(stereo, strength, popout, depth);
+        static OpengpXrView seen{};
+        OpengpXrView now{};
+        if (opengp_xr_get_view(&now)) {
+          if (menu.is_open() && std::memcmp(&vr_view, &seen, sizeof(seen)) != 0) {
+            opengp_xr_set_view(&vr_view);
+            opengp_xr_get_view(&now);
+          }
+          vr_view = seen = now;
+          video::Renderer::StereoParams p;
+          p.on = now.mode != 0;
+          p.strength = now.effect;
+          p.popout = now.popout;
+          p.depth = now.depth;
+          p.kart_disparity = now.kart_disparity;
+          p.camera = now.camera;
+          renderer.set_stereo(p);
+        }
       }
 #endif
       os::g_main_activity.set("handling the window's events");

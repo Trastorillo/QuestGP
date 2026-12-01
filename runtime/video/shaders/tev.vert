@@ -23,14 +23,17 @@ layout(location = 10) in vec3 in_tex7;
 // is nearer stays there, so close-ups never cross the eyes). Elsewhere all 0.
 // Shifting x by s * (w - focus) is the game's own projection seen from an eye
 // moved sideways in view space, with the views converging at `focus`.
-layout(set = 1, binding = 0, std140) uniform Stereo { vec4 stereo; };
+// camera: the draw's host clip change for the camera one unit further back
+// (gx::DrawCmd::camera_back) times the units (the headset's camera
+// distance), added first.
+layout(set = 1, binding = 0, std140) uniform Stereo { vec4 stereo; vec4 camera; };
 
 layout(location = 0) out vec4 v_color0;
 layout(location = 1) out vec4 v_color1;
 layout(location = 2) out vec3 v_tex[8];
 
 void main() {
-  vec4 pos = in_pos;
+  vec4 pos = in_pos + camera;
   if (stereo.z != 0.0) pos.x += stereo.x * max(pos.w - stereo.y, -stereo.w * pos.w);
   gl_Position = pos;
   v_color0 = in_color0;

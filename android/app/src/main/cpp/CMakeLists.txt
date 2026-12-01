@@ -32,6 +32,7 @@ add_library(opengp_xr SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/ui_canvas.cpp)
 target_link_libraries(opengp_xr PRIVATE SDL3::SDL3 OpenXR::openxr_loader EGL GLESv3 android log)
 target_compile_options(opengp_xr PRIVATE -Wno-missing-field-initializers)
+target_include_directories(opengp_xr PRIVATE ${OPENGP_ROOT}/runtime)
 
 add_library(main SHARED ${CMAKE_CURRENT_SOURCE_DIR}/android_main.cpp)
 target_link_libraries(main PRIVATE opengp_xr SDL3::SDL3 log dl)

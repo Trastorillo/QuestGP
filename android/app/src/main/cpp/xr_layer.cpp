@@ -45,6 +45,7 @@
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
 
+#include "app/xr_view.h"
 #include "game_select.h"
 
 #include <algorithm>
@@ -79,6 +80,7 @@ struct Config {
   float stereo_popout = 0.2f;
   float world_scale = 1.0f;
   float stereo_depth = 1.2f;
+  float camera_distance = 1.0f;
   bool enabled = true;
 };
 
@@ -107,7 +109,8 @@ Config read_config(const std::string& path) {
     else if (key == "stereo") c.stereo = v != 0.0f;
     else if (key == "stereo_strength") c.stereo_strength = std::clamp(v, 0.0f, 0.035f);
     else if (key == "stereo_popout") c.stereo_popout = std::clamp(v, 0.0f, 1.0f);
-    else if (key == "world_scale" && v > 0) c.world_scale = std::clamp(v, 0.25f, 3.0f);
+    else if (key == "world_scale" && v > 0) c.world_scale = std::clamp(v, 0.25f, 1.0f);
+    else if (key == "camera_distance" && v > 0) c.camera_distance = std::clamp(v, 1.0f, 3.0f);
     else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
   return c;
@@ -119,19 +122,32 @@ std::mutex g_frame_mutex;
 std::vector<unsigned char> g_write, g_ready, g_upload;  // rows from the bottom (GL)
 bool g_ready_new = false;
 bool g_ready_stereo = false, g_upload_stereo = false;  // which hold both eyes
-std::atomic<bool> g_stereo_on{true};
-std::atomic<float> g_stereo_strength{0.016f};
-// The world's scale on the 3D screen (xr.ini world_scale, right grip + right
-// stick): more separation between the eyes makes the game's world look
-// smaller (a model), less makes it look big. The 3D's strength times it.
-std::atomic<float> g_world_scale{1.0f};
-bool g_scale_changed = false;  // the XR thread's: save when the grip is let go
-// How far the screen's plane goes into the scene (xr.ini stereo_depth, right
-// grip + right stick left/right): 1 puts the nearest of it (the kart) on the
-// screen; more pushes everything further back.
-std::atomic<float> g_stereo_depth{1.2f};
-bool g_depth_changed = false;
+// The view settings (app/xr_view.h): the menu's VR page and the grip
+// shortcuts change them, the launcher reads them every frame, the layer's
+// thread uses the screen's and saves them (xr.ini) a second after a change.
+std::mutex g_view_mutex;
+OpengpXrView g_view{};
+bool g_view_dirty = false;
+std::chrono::steady_clock::time_point g_view_changed;
+float g_refresh_applied = 0.0f;  // the layer's thread
 std::string g_xr_ini;
+
+// The world scale as the kart's crossed disparity: seen at `world_scale` of
+// the screen's distance (the eyes 63 mm apart), in host NDC of the screen.
+float kart_disparity(const OpengpXrView& v) {
+  const float k = std::clamp(v.world_scale, 0.25f, 1.0f);
+  return 2.0f * 0.063f * (1.0f / k - 1.0f) / std::max(v.screen_width, 0.2f);
+}
+
+OpengpXrView view_copy() {
+  std::lock_guard lock(g_view_mutex);
+  return g_view;
+}
+
+void view_changed_locked() {
+  g_view_dirty = true;
+  g_view_changed = std::chrono::steady_clock::now();
+}
 
 // Sets one key of xr.ini (its line replaced, or added).
 void save_xr_value(const std::string& key, const std::string& value) {
@@ -430,7 +446,8 @@ bool create_session() {
   return true;
 }
 
-void session_started() {
+void apply_refresh(float wanted) {
+  g_refresh_applied = wanted;
   if (g_xr.request_refresh && g_xr.enumerate_refresh) {
     uint32_t n = 0;
     g_xr.enumerate_refresh(g_xr.session, 0, &n, nullptr);
@@ -438,10 +455,33 @@ void session_started() {
     g_xr.enumerate_refresh(g_xr.session, n, &n, rates.data());
     float best = 0;
     for (float r : rates)
-      if (std::fabs(r - g_xr.config.refresh) < std::fabs(best - g_xr.config.refresh)) best = r;
+      if (std::fabs(r - wanted) < std::fabs(best - wanted)) best = r;
     if (best > 0 && check(g_xr.request_refresh(g_xr.session, best), "xrRequestDisplayRefreshRateFB"))
       XRLOG("refresh rate %.0f Hz", best);
   }
+}
+
+// Saves the view settings to xr.ini.
+void save_view(const OpengpXrView& v) {
+  char value[32];
+  auto put = [&](const char* key, float x, const char* fmt) {
+    std::snprintf(value, sizeof(value), fmt, x);
+    save_xr_value(key, value);
+  };
+  put("stereo", static_cast<float>(v.mode != 0), "%.0f");
+  put("stereo_strength", v.effect, "%.4f");
+  put("stereo_depth", v.depth, "%.2f");
+  put("world_scale", v.world_scale, "%.2f");
+  put("camera_distance", v.camera, "%.2f");
+  put("screen_width", v.screen_width, "%.2f");
+  put("screen_distance", v.screen_distance, "%.2f");
+  put("refresh", v.refresh, "%.0f");
+  XRLOG("view saved: 3D %d, effect %.4f, depth %.2f, world scale %.2f, camera %.2f, screen %.2f m at %.2f m, %.0f Hz",
+        v.mode, v.effect, v.depth, v.world_scale, v.camera, v.screen_width, v.screen_distance, v.refresh);
+}
+
+void session_started() {
+  apply_refresh(view_copy().refresh);
   if (g_xr.perf_level) {
     // The game's CPU work (the recompiled code, the emulated GPU) is the heavy part.
     g_xr.perf_level(g_xr.session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
@@ -653,48 +693,31 @@ void update_pad(XrTime time) {
   const float dt = std::min(0.1f, std::chrono::duration<float>(now - last_pad).count());
   last_pad = now;
   if (right_grip_only) {
+    std::lock_guard lock(g_view_mutex);
     if (right_click && !click_was) {
-      g_stereo_on = !g_stereo_on.load();
-      XRLOG("3D screen %s", g_stereo_on.load() ? "on" : "off");
+      g_view.mode = g_view.mode == 0 ? 1 : 0;
+      view_changed_locked();
+      XRLOG("3D screen %s", g_view.mode ? "on" : "off");
     }
+    static auto last_log = now;
+    const bool log = now - last_log > std::chrono::milliseconds(500);
     if (std::fabs(right.x) > 0.3f && std::fabs(right.x) > std::fabs(right.y)) {
       // Right: the scene further back.
-      const float v = std::clamp(g_stereo_depth.load() * std::exp(right.x * 0.8f * dt), 0.5f, 5.0f);
+      g_view.depth = std::clamp(g_view.depth * std::exp(right.x * 0.8f * dt), 0.5f, 5.0f);
       tick(right.x * 0.8f * dt);
-      g_stereo_depth = v;
-      g_depth_changed = true;
-      static auto last_depth_log = now;
-      if (now - last_depth_log > std::chrono::milliseconds(500)) {
-        XRLOG("3D depth %.2f", v);
-        last_depth_log = now;
-      }
+      view_changed_locked();
+      if (log) XRLOG("3D depth %.2f", g_view.depth);
     } else if (std::fabs(right.y) > 0.3f) {
-      // Up: a bigger world (less separation); down: a model.
-      const float v = std::clamp(g_world_scale.load() * std::exp(right.y * 0.8f * dt), 0.25f, 3.0f);
+      // Up: the world bigger (the kart as on the screen); down: a model.
+      g_view.world_scale = std::clamp(g_view.world_scale * std::exp(right.y * 0.8f * dt), 0.25f, 1.0f);
       tick(right.y * 0.8f * dt);
-      g_world_scale = v;
-      g_scale_changed = true;
-      static auto last_log = now;
-      if (now - last_log > std::chrono::milliseconds(500)) {
-        XRLOG("world scale %.2f", v);
-        last_log = now;
+      view_changed_locked();
+      if (log) {
+        XRLOG("world scale %.2f: the kart seen at %.2f m (the screen at %.2f m), disparity %.4f", g_view.world_scale,
+              g_view.world_scale * g_view.screen_distance, g_view.screen_distance, kart_disparity(g_view));
       }
     }
-  } else {
-    // Kept once the grip is let go.
-    char value[32];
-    if (g_scale_changed) {
-      g_scale_changed = false;
-      std::snprintf(value, sizeof(value), "%.2f", g_world_scale.load());
-      save_xr_value("world_scale", value);
-      XRLOG("world scale %s saved", value);
-    }
-    if (g_depth_changed) {
-      g_depth_changed = false;
-      std::snprintf(value, sizeof(value), "%.2f", g_stereo_depth.load());
-      save_xr_value("stereo_depth", value);
-      XRLOG("3D depth %s saved", value);
-    }
+    if (log) last_log = now;
   }
   // A click that toggled the 3D is not the game's until it is released.
   static bool click_taken = false;
@@ -772,7 +795,25 @@ void upload_picture() {
   }
 }
 
+void view_housekeeping() {
+  OpengpXrView save{};
+  bool do_save = false;
+  float refresh = 0.0f;
+  {
+    std::lock_guard lock(g_view_mutex);
+    refresh = g_view.refresh;
+    if (g_view_dirty && std::chrono::steady_clock::now() - g_view_changed > std::chrono::seconds(1)) {
+      g_view_dirty = false;
+      save = g_view;
+      do_save = true;
+    }
+  }
+  if (refresh != g_refresh_applied) apply_refresh(refresh);
+  if (do_save) save_view(save);
+}
+
 void frame() {
+  view_housekeeping();
   XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
   XrFrameState fs{XR_TYPE_FRAME_STATE};
   if (!check(xrWaitFrame(g_xr.session, &wi, &fs), "xrWaitFrame")) return;
@@ -787,6 +828,7 @@ void frame() {
         std::chrono::steady_clock::now() - t0).count());
   }
 
+  const OpengpXrView view = view_copy();
   // One quad for both eyes, or one per eye (the 3D screen: each its half).
   XrCompositionLayerQuad quads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
   const XrCompositionLayerBaseHeader* layers[2];
@@ -801,8 +843,8 @@ void frame() {
       quad.subImage.imageRect = {{static_cast<int32_t>(e * kWidth), 0},
                                  {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
       quad.pose.orientation.w = 1.0f;
-      quad.pose.position = {0.0f, g_xr.config.screen_height, -g_xr.config.screen_distance};
-      quad.size = {g_xr.config.screen_width, g_xr.config.screen_width * kHeight / kWidth};
+      quad.pose.position = {0.0f, g_xr.config.screen_height, -view.screen_distance};
+      quad.size = {view.screen_width, view.screen_width * kHeight / kWidth};
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
   }
@@ -873,10 +915,19 @@ extern "C" bool opengp_xr_start(void) {
   if (JNIEnv* env = static_cast<JNIEnv*>(SDL_GetAndroidJNIEnv())) env->GetJavaVM(&g_vm);
   XRLOG("session created");
   const std::size_t bytes = std::size_t{2 * kWidth} * kHeight * 4;  // room for both eyes
-  g_stereo_on = g_xr.config.stereo;
-  g_stereo_strength = g_xr.config.stereo_strength;
-  g_world_scale = g_xr.config.world_scale;
-  g_stereo_depth = g_xr.config.stereo_depth;
+  {
+    std::lock_guard lock(g_view_mutex);
+    const Config& c = g_xr.config;
+    g_view.mode = c.stereo ? 1 : 0;
+    g_view.effect = c.stereo_strength;
+    g_view.depth = c.stereo_depth;
+    g_view.world_scale = c.world_scale;
+    g_view.camera = c.camera_distance;
+    g_view.screen_width = c.screen_width;
+    g_view.screen_distance = c.screen_distance;
+    g_view.refresh = c.refresh;
+    g_view.popout = c.stereo_popout;
+  }
   g_write.assign(bytes, 0);
   g_ready.assign(bytes, 0);
   g_upload.assign(bytes, 0);
@@ -885,14 +936,29 @@ extern "C" bool opengp_xr_start(void) {
   return true;
 }
 
-// The launcher, every loop: the 3D screen's state (Renderer::set_stereo).
-extern "C" bool opengp_xr_stereo(float* strength, float* popout, float* depth) {
-  *depth = g_stereo_depth.load();
-  // A world shown smaller needs the eyes further apart in it: the
-  // separation grows as the scale shrinks (1 / scale).
-  *strength = std::min(0.035f, g_stereo_strength.load() / g_world_scale.load());
-  *popout = g_xr.config.stereo_popout;
-  return g_stereo_on.load();
+// app/xr_view.h
+extern "C" bool opengp_xr_get_view(OpengpXrView* out) {
+  if (!g_active) return false;
+  std::lock_guard lock(g_view_mutex);
+  *out = g_view;
+  out->kart_disparity = kart_disparity(g_view);
+  return true;
+}
+
+extern "C" void opengp_xr_set_view(const OpengpXrView* v) {
+  std::lock_guard lock(g_view_mutex);
+  OpengpXrView n = *v;
+  n.mode = std::clamp(n.mode, 0, 2);
+  n.effect = std::clamp(n.effect, 0.0f, 0.035f);
+  n.depth = std::clamp(n.depth, 0.5f, 5.0f);
+  n.world_scale = std::clamp(n.world_scale, 0.25f, 1.0f);
+  n.camera = std::clamp(n.camera, 1.0f, 3.0f);
+  n.screen_width = std::clamp(n.screen_width, 0.5f, 30.0f);
+  n.screen_distance = std::clamp(n.screen_distance, 0.5f, 50.0f);
+  n.popout = g_view.popout;
+  if (std::memcmp(&n, &g_view, sizeof(n)) == 0) return;
+  g_view = n;
+  view_changed_locked();
 }
 
 // libmain.so: one key of user/xr.ini (the game chosen).

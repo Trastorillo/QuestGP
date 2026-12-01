@@ -10,6 +10,8 @@
 // player chose otherwise or it is linked to other cabinets.
 #pragma once
 
+#include "app/xr_view.h"
+
 #include <chrono>
 #include <functional>
 #include <string>
@@ -46,6 +48,9 @@ struct MenuModel {
   Profiler::LiveStats profile;
   bool overlay = false;
   std::function<void()> toggle_overlay;
+  // The headset's view settings (Meta Quest): edited in place on the VR
+  // page; null without the headset (the page is hidden).
+  OpengpXrView* vr = nullptr;
 };
 
 // A notice's kind: information, or a problem (a save that failed).
@@ -97,8 +102,8 @@ class Menu final : public video::Overlay {
  private:
   using Clock = std::chrono::steady_clock;
   enum class Screen { Card, Settings };
-  enum class Page { Game, Video, Sound, Controls, Camera, Link, Profiler };
-  static constexpr int kPageCount = 7;
+  enum class Page { Game, Video, Sound, Controls, Camera, Link, Profiler, VR };
+  static constexpr int kPageCount = 8;
   enum class Confirm { None, Quit, TestMenu, RestoreDefaults };
   struct Notice {
     std::string text;
@@ -124,6 +129,7 @@ class Menu final : public video::Overlay {
   void page_camera(MenuModel& m);
   void page_link(MenuModel& m);
   void page_profiler(MenuModel& m);
+  void page_vr(MenuModel& m);
   void draw_confirm(MenuModel& m);
   void draw_hints(bool pages);
   void draw_paused(MenuModel& m);

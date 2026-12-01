@@ -137,16 +137,18 @@ class Renderer {
   // The headset's 3D screen: each frame drawn once per eye, perspective draws
   // shifted (tev.vert); `strength` is the eyes' separation at infinity in
   // host NDC (0.03 ~ a 4 m screen's 6 cm). Off: one picture for both eyes.
-  // `popout`: how far in front of the screen things may come, as a fraction
-  // of the separation at infinity.
-  // `depth`: the screen's plane moved into the scene (1: at the automatic
-  // focus, the nearest of the scene; more: everything further back).
-  void set_stereo(bool on, float strength, float popout = 0.25f, float depth = 1.0f) {
-    stereo_on_ = on;
-    stereo_strength_ = strength;
-    stereo_popout_ = popout;
-    stereo_depth_ = depth > 0.0f ? depth : 1.0f;
-  }
+  // The headset's view settings (xr_layer.cpp, the menu's VR page):
+  struct StereoParams {
+    bool on = false;         // the 3D screen
+    float strength = 0.02f;  // the eyes' separation at infinity (host NDC): the 3D effect
+    float popout = 0.25f;    // how far in front of the screen things may come (of `strength`)
+    float depth = 1.0f;      // the screen's plane moved into the scene (more: all further back)
+    // The world's scale: the kart (the scene's nearest) seen this far in front
+    // of the screen, as a disparity (host NDC, crossed); 0: on the screen.
+    float kart_disparity = 0.0f;
+    float camera = 1.0f;     // the game camera's distance to what it looks at, times this
+  };
+  void set_stereo(const StereoParams& p) { stereo_ = p; }
   // The depth the 3D screen converges at (perspective w, chosen per frame).
   float stereo_focus() const { return stereo_focus_; }
   // Drawn over every presented frame (nullptr: nothing).
@@ -225,15 +227,15 @@ class Renderer {
   void present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect, int eye = 0, bool last = true);
   // The 3D screen: the eye of the current EFB pass (-1 left, 1 right, 0
   // none), the vertex uniform last pushed for the draws, the focus.
-  bool stereo_on_ = false;
-  float stereo_strength_ = 0.02f;
-  float stereo_popout_ = 0.25f;
-  float stereo_depth_ = 1.0f;
+  StereoParams stereo_;
+  float camera_back_ = 0.0f;   // this frame's camera move (game units)
+  float stereo_plane_ = 0.0f;  // this frame's convergence depth (w)
+  float stereo_cap_ = 0.0f;    // and the pop-out cap
   float stereo_focus_ = 0.0f;
   int eye_ = 0;
-  float pushed_stereo_[4] = {};
+  float pushed_stereo_[8] = {};
   bool stereo_pushed_ = false;
-  void push_stereo(bool perspective);
+  void push_stereo(const gx::DrawCmd& d);
   void choose_focus(const gx::Frame& f);
   void keep_left_xfb(SDL_GPUCommandBuffer* cmd, const Texture& xfb);
   void capture(SDL_GPUCommandBuffer* cmd, const Texture& xfb);
