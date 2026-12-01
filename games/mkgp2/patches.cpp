@@ -132,6 +132,24 @@ PPC_FUNC(GXCopyDisp) {
   __imp__GXCopyDisp(ctx, base);
 }
 
+// The draw manager's near cull, opened for the headset (widescreen.h).
+PPC_FUNC(clDrawMan_AddSorted) {
+  const widescreen::NearCull n = widescreen::near_cull_open(ctx.gpr[3], base);
+  __imp__clDrawMan_AddSorted(ctx, base);
+  widescreen::near_cull_close(n, base);
+}
+PPC_FUNC(clDrawMan_AddSorted_NoDepthBias) {
+  const widescreen::NearCull n = widescreen::near_cull_open(ctx.gpr[3], base);
+  __imp__clDrawMan_AddSorted_NoDepthBias(ctx, base);
+  widescreen::near_cull_close(n, base);
+}
+PPC_FUNC(clDrawMan_AddSorted_DepthRange) {
+  const widescreen::NearCull n = widescreen::near_cull_open(ctx.gpr[3], base);
+  __imp__clDrawMan_AddSorted_DepthRange(ctx, base);
+  widescreen::near_cull_close(n, base);
+}
+
+
 // A race starts: going back in the menus after it stays in its play.
 PPC_FUNC(RaceScene_Init) {
   menu_back::forget();

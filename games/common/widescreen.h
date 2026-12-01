@@ -132,4 +132,25 @@ inline void frustums_update(gekko::u8* base) {
   applied = margin;
 }
 
+// The draw manager's near cull (clDrawMan_AddSorted and its two variants,
+// both games): an object whose bounding sphere lies wholly nearer than the
+// manager's near value (+0x1C, view depth) is not drawn: the bridge's planks
+// under the camera, that the headset's player looks down at. With a culling
+// margin (the immersive mode, a camera moved back) that value is lowered by
+// it for the call and put back after.
+struct NearCull {
+  gekko::u32 addr = 0;
+  float old = 0.0f;
+};
+inline NearCull near_cull_open(gekko::u32 manager, gekko::u8* base) {
+  const float margin = gx::Frontend::g_near_margin.load(std::memory_order_relaxed);
+  if (!manager || margin <= 0.0f) return {};
+  const NearCull n{manager + 0x1C, frustum_rd(base, manager + 0x1C)};
+  frustum_wr(base, n.addr, n.old - std::min(margin, 1e6f));
+  return n;
+}
+inline void near_cull_close(const NearCull& n, gekko::u8* base) {
+  if (n.addr) frustum_wr(base, n.addr, n.old);
+}
+
 }  // namespace widescreen

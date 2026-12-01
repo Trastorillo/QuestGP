@@ -1355,6 +1355,11 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   }
   else if (camera_back_ > 0.0f) margin = 1.5f * camera_back_;
   gx::Frontend::g_cull_margin.store(margin, std::memory_order_relaxed);
+  // The near cull: whatever "draw around" says, in immersive what is under
+  // and just behind the camera (the bridge's planks) stays.
+  float near_margin = margin;
+  if (immersive_frame_ && camera_focus_ > 0.0f) near_margin = std::max(near_margin, 2.0f * (camera_focus_ + camera_back_));
+  gx::Frontend::g_near_margin.store(std::min(near_margin, 1e6f), std::memory_order_relaxed);
   // The camera moved back so that what it looks at (the focus: the kart) is
   // `camera` times as far; the screen's plane where the kart then is, moved
   // so that the kart comes out to the world scale's distance (its disparity:

@@ -82,6 +82,8 @@ class Frontend {
   // drawn: what passes beside and under the camera (the renderer sets it,
   // from the kart's distance).
   static inline std::atomic<float> g_cull_margin{0.0f};
+  // The draw manager's near cull opened by this much (immersive: always).
+  static inline std::atomic<float> g_near_margin{0.0f};
 
   // Command stream input (see gx::Decoder). `cp` is the CP register file.
   void bp_write(u8 reg, u32 value);
