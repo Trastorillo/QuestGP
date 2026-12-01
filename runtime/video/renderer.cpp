@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 
+#include "gx/frontend.h"
 #include "os/activity.h"
 #include "os/notice.h"
 
@@ -1343,6 +1344,10 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     }
   }
   immersive_last_tag_ = immersive_frame_ ? immersive_tag_ : 0;
+  // The games' culling keeps what is within twice the kart's distance of the
+  // camera, whatever the side (gx::Frontend::g_cull_margin).
+  gx::Frontend::g_cull_margin.store(immersive_frame_ && camera_focus_ > 0.0f ? 2.0f * (camera_focus_ + camera_back_) : 0.0f,
+                                    std::memory_order_relaxed);
   // The camera moved back so that what it looks at (the focus: the kart) is
   // `camera` times as far; the screen's plane where the kart then is, moved
   // so that the kart comes out to the world scale's distance (its disparity:

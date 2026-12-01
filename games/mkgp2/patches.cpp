@@ -119,8 +119,10 @@ PPC_FUNC(RingBuffer_GetKartSlot) {
 
 // The culling frustum builder: widened in widescreen (widescreen.h).
 PPC_FUNC(fn_80138184) {
+  const gekko::u32 frustum = ctx.gpr[3];
   widescreen::widen_frustum(ctx);
   __imp__fn_80138184(ctx, base);
+  widescreen::loosen_frustum(frustum, base);
 }
 
 // A race starts: going back in the menus after it stays in its play.

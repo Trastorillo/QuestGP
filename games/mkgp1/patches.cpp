@@ -66,8 +66,10 @@ PPC_FUNC(DVDConvertPathToEntrynum) {
 // CObj_UpdatePerspParam and Scene3D_SetupProjection): widened in widescreen
 // (widescreen.h).
 PPC_FUNC(fn_8010948C) {
+  const gekko::u32 frustum = ctx.gpr[3];
   widescreen::widen_frustum(ctx);
   __imp__fn_8010948C(ctx, base);
+  widescreen::loosen_frustum(frustum, base);
 }
 
 }  // namespace guest

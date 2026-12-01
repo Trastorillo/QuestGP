@@ -78,6 +78,10 @@ class Frontend {
   // what the player sees around them is drawn (games/common/widescreen.h):
   // 0 as the game, 1 wide, 2 as wide as a frustum goes.
   static inline std::atomic<u32> g_cull_widen{0};
+  // And how far (game units) behind each of its planes things are still
+  // drawn: what passes beside and under the camera (the renderer sets it,
+  // from the kart's distance).
+  static inline std::atomic<float> g_cull_margin{0.0f};
 
   // Command stream input (see gx::Decoder). `cp` is the CP register file.
   void bp_write(u8 reg, u32 value);
