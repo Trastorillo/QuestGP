@@ -108,6 +108,8 @@ bool g_ready_stereo = false, g_upload_stereo = false;  // which hold both eyes
 std::atomic<bool> g_stereo_on{true};
 std::atomic<float> g_stereo_strength{0.02f};
 std::atomic<unsigned> g_frames_in{0};
+std::atomic<unsigned long long> g_sink_ns{0}, g_upload_ns{0};  // time in opengp_xr_frame / upload_picture
+std::atomic<unsigned> g_uploads{0};
 
 // --- The session -------------------------------------------------------------
 
@@ -661,6 +663,7 @@ void upload_picture() {
   if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) {
     g_xr.image_released = true;
     g_xr.shown_stereo = g_upload_stereo;
+    g_uploads.fetch_add(1);
   }
 }
 
@@ -672,7 +675,12 @@ void frame() {
   if (!XR_SUCCEEDED(xrBeginFrame(g_xr.session, &bi))) return;
 
   update_pad(fs.predictedDisplayTime);
-  upload_picture();
+  {
+    const auto t0 = std::chrono::steady_clock::now();
+    upload_picture();
+    g_upload_ns += static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now() - t0).count());
+  }
 
   // One quad for both eyes, or one per eye (the 3D screen: each its half).
   XrCompositionLayerQuad quads[2] = {{XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
@@ -721,7 +729,10 @@ void run() {
     if (now - last_log >= std::chrono::seconds(10)) {
       const double s = std::chrono::duration<double>(now - last_log).count();
       const unsigned in = g_frames_in.load();
-      XRLOG("%.1f headset frames/s, %.1f game pictures/s", frames / s, (in - last_in) / s);
+      const unsigned pictures = in - last_in;
+      XRLOG("%.1f headset frames/s, %.1f game pictures/s; per picture: copy %.2f ms (render thread), upload %.2f ms",
+            frames / s, pictures / s, pictures ? g_sink_ns.exchange(0) / 1e6 / pictures : 0.0,
+            g_uploads.load() ? g_upload_ns.exchange(0) / 1e6 / g_uploads.exchange(0) : 0.0);
       frames = 0;
       last_in = in;
       last_log = now;
@@ -786,6 +797,7 @@ extern "C" bool opengp_xr_active(unsigned* width, unsigned* height) {
 // rows from the top, turned over for GL (row 0 at the bottom).
 // Stereo: both eyes side by side (width = 2 x the eye's).
 extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo) {
+  const auto t0 = std::chrono::steady_clock::now();
   if (width != (stereo ? 2 * kWidth : kWidth) || height != kHeight) return;
   const std::size_t row = std::size_t{width} * 4;
   for (unsigned y = 0; y < height; ++y)
@@ -797,4 +809,6 @@ extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsig
     g_ready_new = true;
   }
   g_frames_in.fetch_add(1);
+  g_sink_ns += static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - t0).count());
 }
