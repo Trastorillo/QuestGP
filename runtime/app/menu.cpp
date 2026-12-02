@@ -668,6 +668,11 @@ void Menu::page_vr(MenuModel& m) {
                     &around, kAround))
     v.draw_around = around;
 
+  bool reprojection = v.reprojection != 0;
+  if (w::row_toggle({"Reproyecci\xC3\xB3n", "Ventana e inmersivo: cada refresco de las gafas se vuelve a dibujar para donde est\xC3\xA1n tus ojos, con la profundidad de la imagen. M\xC3\xA1s fluido aunque el juego vaya a menos de 60."},
+                    &reprojection))
+    v.reprojection = reprojection ? 1 : 0;
+
   // The game's internal resolution (the Video page's, the same setting).
   static const std::vector<std::string> kScales = {"Auto (2\xC3\x97)", "1\xC3\x97", "2\xC3\x97", "3\xC3\x97", "4\xC3\x97"};
   int resolution = static_cast<int>(std::min<u32>(m.settings->internal_resolution, 4));

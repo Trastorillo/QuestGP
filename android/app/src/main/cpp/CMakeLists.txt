@@ -27,6 +27,7 @@ add_subdirectory(${OPENGP_ROOT} opengp)
 
 add_library(opengp_xr SHARED
   ${CMAKE_CURRENT_SOURCE_DIR}/xr_layer.cpp
+  ${CMAKE_CURRENT_SOURCE_DIR}/reproj.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/android_glue.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/game_select.cpp
   ${CMAKE_CURRENT_SOURCE_DIR}/ui_canvas.cpp)

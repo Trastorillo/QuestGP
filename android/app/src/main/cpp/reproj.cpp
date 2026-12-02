@@ -1,0 +1,398 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//
+// Reprojection with depth (reproj.h).
+//
+// Each eye's picture is a grid of vertices on its depth's texels. A texel's
+// depth v is the inverse of the distance along the drawn eye's view axis, so
+// the point it saw is, in the drawn eye's space, homogeneous
+//   (tan_x, tan_y, -1, v)  ~  (tan_x d, tan_y d, -d, 1)  with d = 1 / v,
+// and v = 0 (nothing drawn) is a direction: it only turns with the eye. One
+// matrix per eye takes it to where the eye is now:
+//   clip = projection(now) x view(now) x pose(drawn).
+// The depth test keeps the nearest where the grid folds over itself; what
+// was hidden in the drawn picture and shows now is stretched from its edges.
+#include "reproj.h"
+
+#include <android/log.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstring>
+#include <map>
+#include <vector>
+
+#define RLOG(...) __android_log_print(ANDROID_LOG_INFO, "OpenGP-XR", __VA_ARGS__)
+
+namespace reproj {
+namespace {
+
+constexpr int kStep = 3;          // a vertex every this many depth texels
+constexpr float kNear = 0.02f;    // m: nearer than this is clipped
+
+unsigned g_panel_w = 0, g_panel_h = 0;
+GLuint g_color = 0, g_depth = 0;  // the source's textures
+unsigned g_depth_w = 0, g_depth_h = 0;
+GLuint g_grid_vbo = 0, g_grid_ibo = 0, g_grid_vao = 0;
+GLsizei g_grid_indices = 0;
+int g_grid_nx = 0, g_grid_ny = 0;
+GLuint g_warp = 0, g_copy = 0, g_copy_vao = 0;
+GLint u_depth = -1, u_color = -1, u_clip = -1, u_tan = -1, u_plane = -1, u_dorigin = -1, u_dsize = -1,
+      u_cscale = -1, u_coffset = -1;
+GLint c_color = -1, c_rect = -1;
+GLuint g_rb = 0;                      // the depth buffer for the grids
+unsigned g_rb_w = 0, g_rb_h = 0;
+std::map<GLuint, GLuint> g_fbos;      // per swapchain image
+bool g_ok = false, g_has = false, g_menu = false;
+Eye g_drawn[2];
+
+const char* kWarpVs = R"(#version 300 es
+layout(location = 0) in vec2 a_uv;   // over the eye's picture, from its bottom left
+uniform highp sampler2D u_depth;
+uniform highp mat4 u_clip;           // now's clip from the drawn eye's space
+uniform highp vec4 u_tan;            // the drawn frustum's tangents: left, right, down, up
+uniform highp float u_plane;         // the window's plane (1 / distance), 0: none
+uniform highp ivec2 u_dorigin;       // the eye's depth in the depth texture
+uniform highp ivec2 u_dsize;
+uniform highp vec2 u_cscale, u_coffset;  // the colour's uv
+out highp vec2 v_uv;
+void main() {
+  ivec2 t = clamp(ivec2(a_uv * vec2(u_dsize)), ivec2(0), u_dsize - 1);
+  // The nearest of the texel and its neighbours: an edge's vertices go with
+  // what is in front (its outline stays whole; the background stretches).
+  highp float v = texelFetch(u_depth, u_dorigin + t, 0).r;
+  v = max(v, texelFetch(u_depth, u_dorigin + clamp(t + ivec2(1, 0), ivec2(0), u_dsize - 1), 0).r);
+  v = max(v, texelFetch(u_depth, u_dorigin + clamp(t + ivec2(0, 1), ivec2(0), u_dsize - 1), 0).r);
+  v = max(v, texelFetch(u_depth, u_dorigin + clamp(t - ivec2(1, 0), ivec2(0), u_dsize - 1), 0).r);
+  v = max(v, texelFetch(u_depth, u_dorigin + clamp(t - ivec2(0, 1), ivec2(0), u_dsize - 1), 0).r);
+  if (!(v > 0.0)) v = u_plane;
+  highp vec2 tn = vec2(mix(u_tan.x, u_tan.y, a_uv.x), mix(u_tan.z, u_tan.w, a_uv.y));
+  gl_Position = u_clip * vec4(tn, -1.0, v);
+  v_uv = a_uv * u_cscale + u_coffset;
+}
+)";
+
+const char* kWarpFs = R"(#version 300 es
+precision mediump float;
+uniform sampler2D u_color;
+in highp vec2 v_uv;
+out vec4 o_color;
+void main() { o_color = vec4(texture(u_color, v_uv).rgb, 1.0); }
+)";
+
+// The menu's panel as it is: one triangle over the viewport.
+const char* kCopyVs = R"(#version 300 es
+uniform highp vec4 u_rect;  // the source's uv: x0, y0, x1, y1
+out highp vec2 v_uv;
+void main() {
+  vec2 p = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  v_uv = mix(u_rect.xy, u_rect.zw, p);
+  gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
+}
+)";
+
+const char* kCopyFs = R"(#version 300 es
+precision mediump float;
+uniform sampler2D u_color;
+in highp vec2 v_uv;
+out vec4 o_color;
+void main() { o_color = texture(u_color, v_uv); }
+)";
+
+GLuint compile(GLenum type, const char* src) {
+  GLuint s = glCreateShader(type);
+  glShaderSource(s, 1, &src, nullptr);
+  glCompileShader(s);
+  GLint ok = 0;
+  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+  if (!ok) {
+    char log[1024] = "";
+    glGetShaderInfoLog(s, sizeof log, nullptr, log);
+    RLOG("reprojection: shader failed: %s", log);
+    glDeleteShader(s);
+    return 0;
+  }
+  return s;
+}
+
+GLuint program(const char* vs, const char* fs) {
+  const GLuint v = compile(GL_VERTEX_SHADER, vs), f = compile(GL_FRAGMENT_SHADER, fs);
+  if (!v || !f) return 0;
+  GLuint p = glCreateProgram();
+  glAttachShader(p, v);
+  glAttachShader(p, f);
+  glLinkProgram(p);
+  glDeleteShader(v);
+  glDeleteShader(f);
+  GLint ok = 0;
+  glGetProgramiv(p, GL_LINK_STATUS, &ok);
+  if (!ok) {
+    char log[1024] = "";
+    glGetProgramInfoLog(p, sizeof log, nullptr, log);
+    RLOG("reprojection: program failed: %s", log);
+    glDeleteProgram(p);
+    return 0;
+  }
+  return p;
+}
+
+// The grid for an eye's depth of w x h texels.
+void make_grid(unsigned w, unsigned h) {
+  const int nx = std::max(2, static_cast<int>(w) / kStep + 1), ny = std::max(2, static_cast<int>(h) / kStep + 1);
+  if (nx == g_grid_nx && ny == g_grid_ny && g_grid_vao) return;
+  g_grid_nx = nx;
+  g_grid_ny = ny;
+  std::vector<float> uv;
+  uv.reserve(std::size_t(nx) * ny * 2);
+  for (int y = 0; y < ny; ++y)
+    for (int x = 0; x < nx; ++x) {
+      uv.push_back(static_cast<float>(x) / (nx - 1));
+      uv.push_back(static_cast<float>(y) / (ny - 1));
+    }
+  std::vector<uint32_t> idx;
+  idx.reserve(std::size_t(nx - 1) * (ny - 1) * 6);
+  for (int y = 0; y + 1 < ny; ++y)
+    for (int x = 0; x + 1 < nx; ++x) {
+      const uint32_t a = y * nx + x, b = a + 1, c = a + nx, d = c + 1;
+      idx.insert(idx.end(), {a, b, d, a, d, c});
+    }
+  if (!g_grid_vao) {
+    glGenVertexArrays(1, &g_grid_vao);
+    glGenBuffers(1, &g_grid_vbo);
+    glGenBuffers(1, &g_grid_ibo);
+  }
+  glBindVertexArray(g_grid_vao);
+  glBindBuffer(GL_ARRAY_BUFFER, g_grid_vbo);
+  glBufferData(GL_ARRAY_BUFFER, uv.size() * sizeof(float), uv.data(), GL_STATIC_DRAW);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, nullptr);
+  glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, g_grid_ibo);
+  glBufferData(GL_ELEMENT_ARRAY_BUFFER, idx.size() * sizeof(uint32_t), idx.data(), GL_STATIC_DRAW);
+  glBindVertexArray(0);
+  g_grid_indices = static_cast<GLsizei>(idx.size());
+}
+
+// Column-major 4x4 helpers.
+void mul(const float* a, const float* b, float* out) {
+  float r[16];
+  for (int c = 0; c < 4; ++c)
+    for (int row = 0; row < 4; ++row) {
+      float acc = 0.0f;
+      for (int k = 0; k < 4; ++k) acc += a[k * 4 + row] * b[c * 4 + k];
+      r[c * 4 + row] = acc;
+    }
+  std::memcpy(out, r, sizeof r);
+}
+
+// The pose's rotation (column-major 3x3, its columns the pose's axes).
+void rotation(const XrQuaternionf& q, float* R) {
+  const float x = q.x, y = q.y, z = q.z, w = q.w;
+  const float m[9] = {1 - 2 * (y * y + z * z), 2 * (x * y + z * w),     2 * (x * z - y * w),
+                      2 * (x * y - z * w),     1 - 2 * (x * x + z * z), 2 * (y * z + x * w),
+                      2 * (x * z + y * w),     2 * (y * z - x * w),     1 - 2 * (x * x + y * y)};
+  std::memcpy(R, m, sizeof m);
+}
+
+// The eye's space to the LOCAL space.
+void pose_matrix(const XrPosef& p, float* out) {
+  float R[9];
+  rotation(p.orientation, R);
+  std::fill(out, out + 16, 0.0f);
+  for (int c = 0; c < 3; ++c)
+    for (int r = 0; r < 3; ++r) out[c * 4 + r] = R[c * 3 + r];
+  out[12] = p.position.x;
+  out[13] = p.position.y;
+  out[14] = p.position.z;
+  out[15] = 1.0f;
+}
+
+// The LOCAL space to the eye's.
+void view_matrix(const XrPosef& p, float* out) {
+  float R[9];
+  rotation(p.orientation, R);
+  std::fill(out, out + 16, 0.0f);
+  for (int c = 0; c < 3; ++c)
+    for (int r = 0; r < 3; ++r) out[c * 4 + r] = R[r * 3 + c];
+  for (int r = 0; r < 3; ++r)
+    out[12 + r] = -(out[0 + r] * p.position.x + out[4 + r] * p.position.y + out[8 + r] * p.position.z);
+  out[15] = 1.0f;
+}
+
+// The frustum's projection, without a far plane: z / w = 0.999 - near / distance
+// (GL's -1..1), a direction (w 0) at 0.999.
+void projection(const XrFovf& fov, float* out) {
+  const float l = std::tan(fov.angleLeft), r = std::tan(fov.angleRight);
+  const float u = std::tan(fov.angleUp), d = std::tan(fov.angleDown);
+  std::fill(out, out + 16, 0.0f);
+  out[0] = 2.0f / (r - l);
+  out[5] = 2.0f / (u - d);
+  out[8] = (r + l) / (r - l);
+  out[9] = (u + d) / (u - d);
+  out[10] = -0.999f;
+  out[11] = -1.0f;
+  out[14] = -kNear;
+}
+
+GLuint fbo_for(GLuint target, unsigned w, unsigned h) {
+  if (g_rb_w != w || g_rb_h != h) {
+    if (!g_rb) glGenRenderbuffers(1, &g_rb);
+    glBindRenderbuffer(GL_RENDERBUFFER, g_rb);
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, w, h);
+    glBindRenderbuffer(GL_RENDERBUFFER, 0);
+    g_rb_w = w;
+    g_rb_h = h;
+    for (auto& [tex, fbo] : g_fbos) glDeleteFramebuffers(1, &fbo);
+    g_fbos.clear();
+  }
+  auto it = g_fbos.find(target);
+  if (it != g_fbos.end()) return it->second;
+  GLuint fbo = 0;
+  glGenFramebuffers(1, &fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_rb);
+  const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (status != GL_FRAMEBUFFER_COMPLETE) {
+    RLOG("reprojection: framebuffer incomplete 0x%x", status);
+    glDeleteFramebuffers(1, &fbo);
+    return 0;
+  }
+  g_fbos.emplace(target, fbo);
+  return fbo;
+}
+
+}  // namespace
+
+bool init(unsigned panel_width, unsigned panel_height) {
+  if (g_ok) return true;
+  g_panel_w = panel_width;
+  g_panel_h = panel_height;
+  g_warp = program(kWarpVs, kWarpFs);
+  g_copy = program(kCopyVs, kCopyFs);
+  if (!g_warp || !g_copy) return false;
+  u_depth = glGetUniformLocation(g_warp, "u_depth");
+  u_color = glGetUniformLocation(g_warp, "u_color");
+  u_clip = glGetUniformLocation(g_warp, "u_clip");
+  u_tan = glGetUniformLocation(g_warp, "u_tan");
+  u_plane = glGetUniformLocation(g_warp, "u_plane");
+  u_dorigin = glGetUniformLocation(g_warp, "u_dorigin");
+  u_dsize = glGetUniformLocation(g_warp, "u_dsize");
+  u_cscale = glGetUniformLocation(g_warp, "u_cscale");
+  u_coffset = glGetUniformLocation(g_warp, "u_coffset");
+  c_color = glGetUniformLocation(g_copy, "u_color");
+  c_rect = glGetUniformLocation(g_copy, "u_rect");
+  glGenVertexArrays(1, &g_copy_vao);
+
+  glGenTextures(1, &g_color);
+  glBindTexture(GL_TEXTURE_2D, g_color);
+  glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, 3 * panel_width, panel_height);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  g_ok = glGetError() == GL_NO_ERROR;
+  RLOG("reprojection: %s", g_ok ? "ready" : "GL objects failed");
+  return g_ok;
+}
+
+void set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
+                unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu) {
+  if (!g_ok || height != g_panel_h || width > 3 * g_panel_w || depth_width < 2) return;
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glBindTexture(GL_TEXTURE_2D, g_color);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+  if (!g_depth || g_depth_w != depth_width || g_depth_h != depth_height) {
+    if (g_depth) glDeleteTextures(1, &g_depth);
+    glGenTextures(1, &g_depth);
+    glBindTexture(GL_TEXTURE_2D, g_depth);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16F, depth_width, depth_height);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    g_depth_w = depth_width;
+    g_depth_h = depth_height;
+  }
+  glBindTexture(GL_TEXTURE_2D, g_depth);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, depth_width, depth_height, GL_RED, GL_HALF_FLOAT, depth);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  make_grid(depth_width / 2, depth_height);
+  g_drawn[0] = drawn[0];
+  g_drawn[1] = drawn[1];
+  g_menu = menu;
+  g_has = true;
+}
+
+bool has_source() { return g_ok && g_has; }
+void drop_source() { g_has = false; }
+
+void render(GLuint target, unsigned target_width, unsigned target_height, const Eye now[2]) {
+  if (!has_source()) return;
+  const GLuint fbo = fbo_for(target, target_width, target_height);
+  if (!fbo) return;
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_CULL_FACE);
+  glDepthMask(GL_TRUE);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glViewport(0, 0, 2 * g_panel_w, g_panel_h);
+  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+  glClearDepthf(1.0f);
+  glEnable(GL_SCISSOR_TEST);
+  glScissor(0, 0, 2 * g_panel_w, g_panel_h);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glDisable(GL_SCISSOR_TEST);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LESS);
+
+  glUseProgram(g_warp);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, g_depth);
+  glUniform1i(u_depth, 0);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, g_color);
+  glUniform1i(u_color, 1);
+  glBindVertexArray(g_grid_vao);
+  const unsigned dw = g_depth_w / 2;
+  for (int e = 0; e < 2; ++e) {
+    float P[16], V[16], M[16], clip[16];
+    projection(now[e].fov, P);
+    view_matrix(now[e].pose, V);
+    pose_matrix(g_drawn[e].pose, M);
+    mul(V, M, clip);
+    mul(P, clip, clip);
+    glUniformMatrix4fv(u_clip, 1, GL_FALSE, clip);
+    const XrFovf& f = g_drawn[e].fov;
+    glUniform4f(u_tan, std::tan(f.angleLeft), std::tan(f.angleRight), std::tan(f.angleDown), std::tan(f.angleUp));
+    glUniform1f(u_plane, g_drawn[e].plane > 0.0f ? 1.0f / g_drawn[e].plane : 0.0f);
+    glUniform2i(u_dorigin, static_cast<GLint>(e * dw), 0);
+    glUniform2i(u_dsize, static_cast<GLint>(dw), static_cast<GLint>(g_depth_h));
+    glUniform2f(u_cscale, 1.0f / 3.0f, 1.0f);
+    glUniform2f(u_coffset, static_cast<float>(e) / 3.0f, 0.0f);
+    glViewport(static_cast<GLint>(e * g_panel_w), 0, g_panel_w, g_panel_h);
+    glDrawElements(GL_TRIANGLES, g_grid_indices, GL_UNSIGNED_INT, nullptr);
+  }
+  glBindVertexArray(0);
+  glDisable(GL_DEPTH_TEST);
+
+  if (g_menu) {
+    glUseProgram(g_copy);
+    glUniform1i(c_color, 1);
+    glUniform4f(c_rect, 2.0f / 3.0f, 0.0f, 1.0f, 1.0f);
+    glViewport(static_cast<GLint>(2 * g_panel_w), 0, g_panel_w, g_panel_h);
+    glBindVertexArray(g_copy_vao);
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+    glBindVertexArray(0);
+  }
+  glUseProgram(0);
+  glActiveTexture(GL_TEXTURE0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  // Only the colour is wanted: the depth needn't go back to memory.
+  const GLenum discard = GL_DEPTH_ATTACHMENT;
+  glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+}  // namespace reproj

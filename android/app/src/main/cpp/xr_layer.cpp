@@ -47,6 +47,7 @@
 
 #include "app/xr_view.h"
 #include "game_select.h"
+#include "reproj.h"
 
 #include <algorithm>
 #include <atomic>
@@ -87,6 +88,7 @@ struct Config {
   int mode = -1;  // xr.ini mode (0 flat, 1 the 3D window, 2 immersive); -1: from `stereo`
   int draw_around = 1;
   int debug_depth = 0;
+  int reprojection = 1;
   bool enabled = true;
 };
 
@@ -120,6 +122,7 @@ Config read_config(const std::string& path) {
     else if (key == "mode") c.mode = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "draw_around") c.draw_around = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "debug_depth") c.debug_depth = static_cast<int>(v);
+    else if (key == "reprojection") c.reprojection = v != 0.0f ? 1 : 0;
     else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
   return c;
@@ -133,6 +136,11 @@ bool g_ready_new = false;
 bool g_ready_stereo = false, g_upload_stereo = false;  // which hold both eyes
 bool g_ready_menu = false, g_upload_menu = false;      // and the menu's panel
 unsigned g_ready_tag = 0, g_upload_tag = 0;            // and the immersive picture's eyes
+// The eyes' depth (opengp_xr_depth), rows from the bottom, with its tag.
+std::vector<uint16_t> g_depth_write, g_depth_ready, g_depth_upload;
+unsigned g_depth_write_tag = 0, g_depth_ready_tag = 0, g_depth_upload_tag = 0;
+unsigned g_depth_w = 0, g_depth_h = 0;
+bool g_reproj_ok = false;  // the layer's thread: reproj::init succeeded
 
 // The immersive mode's eyes: the poses and fields each frame was drawn for,
 // by tag (the latest few), so that the picture is shown with its own.
@@ -140,12 +148,14 @@ struct EyePair {
   unsigned tag = 0;
   XrPosef pose[2];
   XrFovf fov[2];
+  float plane[2] = {0.0f, 0.0f};  // the window's plane along each eye's view axis (m); 0 immersive
 };
 std::mutex g_eyes_mutex;
 EyePair g_eye_ring[16];
 unsigned g_eye_tag = 0;
 OpengpXrEyes g_eyes_latest{};
 EyePair g_shown_eyes;  // the shown picture's (the layer's thread)
+EyePair g_now_eyes;    // this headset frame's (the layer's thread; tag 0: not located)
 
 // Projection (+y up, depth 0..1) times the inverse of the eye's pose.
 void eye_view_proj(const XrPosef& pose, const XrFovf& fov, float* out) {
@@ -546,6 +556,7 @@ void save_view(const OpengpXrView& v) {
   put("screen_distance", v.screen_distance, "%.2f");
   put("refresh", v.refresh, "%.0f");
   put("draw_around", static_cast<float>(v.draw_around), "%.0f");
+  put("reprojection", static_cast<float>(v.reprojection), "%.0f");
   save_xr_values(values);
   XRLOG("view saved: 3D %d, effect %.4f, depth %.2f, world scale %.2f, camera %.2f, screen %.2f m at %.2f m, %.0f Hz",
         v.mode, v.effect, v.depth, v.world_scale, v.camera, v.screen_width, v.screen_distance, v.refresh);
@@ -843,8 +854,40 @@ void upload_picture() {
     std::swap(g_ready_stereo, g_upload_stereo);
     std::swap(g_ready_menu, g_upload_menu);
     std::swap(g_ready_tag, g_upload_tag);
+    if (g_depth_ready_tag && g_depth_ready_tag == g_upload_tag) {
+      std::swap(g_depth_ready, g_depth_upload);
+      g_depth_upload_tag = g_depth_ready_tag;
+      g_depth_ready_tag = 0;
+    } else {
+      g_depth_upload_tag = 0;
+    }
     g_ready_new = false;
   }
+  // The reprojection: a window or immersive picture with its eyes' depth
+  // goes to the module (drawn again at every headset frame, below), not to
+  // the swapchain.
+  if (g_reproj_ok && view_copy().reprojection && g_upload_tag && g_upload_stereo &&
+      g_depth_upload_tag == g_upload_tag) {
+    EyePair pair;
+    {
+      std::lock_guard lock(g_eyes_mutex);
+      pair = g_eye_ring[g_upload_tag % 16];
+    }
+    if (pair.tag == g_upload_tag) {
+      reproj::Eye drawn[2];
+      for (int e = 0; e < 2; ++e) drawn[e] = {pair.pose[e], pair.fov[e], pair.plane[e]};
+      const unsigned panels = 2u + (g_upload_menu ? 1u : 0u);
+      reproj::set_source(g_upload.data(), panels * kWidth, kHeight, g_depth_upload.data(), g_depth_w, g_depth_h, drawn,
+                         g_upload_menu);
+      g_xr.shown_stereo = true;
+      g_xr.shown_menu = g_upload_menu;
+      g_xr.shown_tag = g_upload_tag;
+      g_shown_eyes = pair;
+      g_uploads.fetch_add(1);
+      return;
+    }
+  }
+  reproj::drop_source();
   uint32_t index = 0;
   XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
   if (!XR_SUCCEEDED(xrAcquireSwapchainImage(g_xr.swapchain, &ai, &index))) return;
@@ -941,6 +984,7 @@ void locate_eyes(XrTime time) {
       pair.fov[e].angleRight = std::atan((hw - ex) / ez);
       pair.fov[e].angleUp = std::atan((hh - ey) / ez);
       pair.fov[e].angleDown = std::atan((-hh - ey) / ez);
+      pair.plane[e] = ez;
       // The window's space to clip (column-major): a point q hits the
       // window's plane at e + (q - e) ez / (ez - q.z), so
       //   x = (ez q.x - ex q.z) / hw, y = (ez q.y - ey q.z) / hh, w = ez - q.z
@@ -971,6 +1015,7 @@ void locate_eyes(XrTime time) {
   }
   g_eye_ring[pair.tag % 16] = pair;
   g_eyes_latest = eyes;
+  g_now_eyes = pair;
 }
 
 void frame() {
@@ -991,6 +1036,26 @@ void frame() {
   }
 
   const OpengpXrView view = view_copy();
+  // The reprojection: both eyes drawn again for this frame's eyes.
+  bool reprojected = false;
+  if (fs.shouldRender && reproj::has_source() && view.reprojection && g_now_eyes.tag &&
+      (g_now_eyes.plane[0] > 0.0f) == (g_shown_eyes.plane[0] > 0.0f)) {
+    uint32_t index = 0;
+    XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+    if (XR_SUCCEEDED(xrAcquireSwapchainImage(g_xr.swapchain, &ai, &index))) {
+      XrSwapchainImageWaitInfo swi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+      swi.timeout = 100'000'000;
+      if (XR_SUCCEEDED(xrWaitSwapchainImage(g_xr.swapchain, &swi))) {
+        reproj::Eye now[2];
+        for (int e = 0; e < 2; ++e) now[e] = {g_now_eyes.pose[e], g_now_eyes.fov[e], g_now_eyes.plane[e]};
+        reproj::render(g_xr.images[index].image, 3 * kWidth, kHeight, now);
+        reprojected = true;
+      }
+      XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+      if (!check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) reprojected = false;
+      else g_xr.image_released = true;
+    }
+  }
   // One quad for both eyes, or one per eye (the 3D screen: each its half).
   XrCompositionLayerQuad quads[3] = {
       {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
@@ -1002,8 +1067,8 @@ void frame() {
                                                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
   bool immersive = false;
   if (g_xr.shown_tag) {
-    const EyePair& pair = g_shown_eyes;
-    if (pair.tag == g_xr.shown_tag) {
+    const EyePair& pair = reprojected ? g_now_eyes : g_shown_eyes;
+    if (reprojected || pair.tag == g_xr.shown_tag) {
       immersive = true;
       for (int e = 0; e < 2; ++e) {
         pviews[e].pose = pair.pose[e];
@@ -1066,6 +1131,7 @@ void run() {
   JNIEnv* env = nullptr;
   if (g_vm) g_vm->AttachCurrentThread(&env, nullptr);
   eglMakeCurrent(g_xr.display, g_xr.surface, g_xr.surface, g_xr.context);
+  g_reproj_ok = reproj::init(kWidth, kHeight);
   auto last_log = std::chrono::steady_clock::now();
   unsigned frames = 0, last_in = 0;
   while (!g_xr.exiting) {
@@ -1134,6 +1200,7 @@ extern "C" bool opengp_xr_start(void) {
     g_view.popout = c.stereo_popout;
     g_view.draw_around = c.draw_around;
     g_view.debug_depth = c.debug_depth;
+    g_view.reprojection = c.reprojection;
   }
   g_write.assign(bytes, 0);
   g_ready.assign(bytes, 0);
@@ -1173,6 +1240,7 @@ extern "C" void opengp_xr_set_view(const OpengpXrView* v) {
   n.world_scale = std::clamp(n.world_scale, 0.25f, 1.0f);
   n.camera = std::clamp(n.camera, 1.0f, 3.0f);
   n.draw_around = std::clamp(n.draw_around, 0, 2);
+  n.reprojection = n.reprojection ? 1 : 0;
   n.screen_width = std::clamp(n.screen_width, 0.5f, 30.0f);
   n.screen_distance = std::clamp(n.screen_distance, 0.5f, 50.0f);
   n.popout = g_view.popout;
@@ -1200,6 +1268,25 @@ extern "C" bool opengp_xr_active(unsigned* width, unsigned* height) {
   *width = kWidth;
   *height = kHeight;
   return true;
+}
+
+// The renderer's depth sink (video::Renderer::set_xr_depth_output), on the
+// render thread just before the picture with the same tag: rows from the
+// top, turned over for GL.
+extern "C" void opengp_xr_depth(const unsigned short* depth, unsigned width, unsigned height, unsigned tag) {
+  if (!depth || width == 0 || height == 0) return;
+  const std::size_t n = std::size_t{width} * height;
+  if (g_depth_write.size() != n) g_depth_write.assign(n, 0);
+  for (unsigned y = 0; y < height; ++y)
+    std::memcpy(g_depth_write.data() + std::size_t{height - 1 - y} * width, depth + std::size_t{y} * width,
+                std::size_t{width} * 2);
+  std::lock_guard lock(g_frame_mutex);
+  if (g_depth_ready.size() != n) g_depth_ready.assign(n, 0);
+  if (g_depth_upload.size() != n) g_depth_upload.assign(n, 0);
+  std::swap(g_depth_write, g_depth_ready);
+  g_depth_ready_tag = tag;
+  g_depth_w = width;
+  g_depth_h = height;
 }
 
 // The renderer's sink (video::Renderer::set_xr_output), on the render thread:

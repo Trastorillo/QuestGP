@@ -127,6 +127,15 @@ class Renderer {
     xr_width_ = width;
     xr_height_ = height;
   }
+  // The headset's reprojection (xr_layer.cpp): immersive and window frames
+  // also carry each eye's depth, the inverse of the distance along its view
+  // axis (metres) as half floats, half the picture's size each way, both
+  // eyes side by side (left, right), rows from the top, 0 where nothing of
+  // the eye's 3D was drawn. Handed to `sink` just before the picture with
+  // the same tag.
+  using XrDepthSink = void (*)(const u16* depth, u32 width, u32 height, unsigned tag);
+  void set_xr_depth_output(XrDepthSink sink) { xr_depth_sink_ = sink; }
+  void set_eye_depth(bool on) { eye_depth_want_ = on; }
   // Hands a finished headset picture to the sink (the main loop, between
   // frames: the last one before the game paused is not held back).
   void poll_xr_output() {
@@ -303,6 +312,18 @@ class Renderer {
   // downloads of it in flight (oldest delivered first).
   XrSink xr_sink_ = nullptr;
   u32 xr_width_ = 0, xr_height_ = 0;
+  // The eyes' depth (set_xr_depth_output): the EFB's second target while a
+  // frame wants it (mrt_), each eye's half-size copy and their download.
+  XrDepthSink xr_depth_sink_ = nullptr;
+  bool eye_depth_want_ = false;
+  bool mrt_ = false;                       // this frame's EFB passes have the second target
+  bool xr_depth_frame_ = false;            // the eyes' depth of the picture being downloaded is this frame's
+  bool eyez_initialised_ = false;
+  SDL_GPUTexture* efb_eyez_ = nullptr;     // R16F, the EFB's size
+  SDL_GPUTexture* xr_depth_[2] = {};       // R16F, each eye's, half the picture each way
+  SDL_GPUGraphicsPipeline* eyez_pipeline_ = nullptr;
+  float xfb_src_[4] = {0, 0, 1, 1};        // the XFB copy's rectangle in the EFB (uv x0, y0, x1, y1)
+  void eye_depth(SDL_GPUCommandBuffer* cmd, int eye);
   SDL_GPUTexture* xr_texture_ = nullptr;
   SDL_GPUTexture* xr_texture_right_ = nullptr;  // the right eye's (stereo)
   SDL_GPUTexture* xr_menu_texture_ = nullptr;   // the overlay's own panel
@@ -320,6 +341,8 @@ class Renderer {
     bool stereo = false;
     bool menu = false;
     unsigned tag = 0;
+    SDL_GPUTransferBuffer* depth_transfer = nullptr;
+    bool depth = false;
   };
   static constexpr int kXrSlots = 4;
   XrSlot xr_slots_[kXrSlots];

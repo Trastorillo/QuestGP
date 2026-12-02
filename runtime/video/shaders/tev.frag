@@ -19,6 +19,12 @@ layout(location = 1) in vec4 v_color1;
 layout(location = 2) in vec3 v_tex[8];
 
 layout(location = 0) out vec4 out_color;
+// The headset's reprojection (Renderer::set_eye_depth): the inverse of the
+// distance along the eye's view axis (metres; gl_FragCoord.w, the eye's clip
+// w being that distance) of the immersive and window draws, 0 for the rest.
+// Only pipelines with the second target keep it.
+layout(location = 1) out vec4 out_eyez;
+layout(location = 12) flat in float v_eyez;
 
 #ifdef IMMERSIVE_DEPTH
 // The immersive mode (tev.vert): the game's depth function of the distance
@@ -386,6 +392,7 @@ bool alpha_compare(int a, int b, uint mode) {
 }
 
 void main() {
+  out_eyez = vec4(v_eyez * gl_FragCoord.w, 0.0, 0.0, 0.0);
   uint genmode = misc_genmode();
   uint num_stages = bitfieldExtract(genmode, 10, 4);  // stages - 1
   uint num_texgens = bitfieldExtract(genmode, 0, 4);

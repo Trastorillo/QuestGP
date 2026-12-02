@@ -48,11 +48,16 @@ layout(location = 2) out vec3 v_tex[8];
 // IMMERSIVE_DEPTH). Zero otherwise.
 layout(location = 10) out vec3 v_view;
 layout(location = 11) flat out vec3 v_depthfn;
+// The eye's depth for the headset's reprojection (tev.frag out_eyez): 1 for
+// the immersive and window draws (the eye's 1 / distance is written), 0 for
+// the rest (written as 0: no depth of the eye's).
+layout(location = 12) flat out float v_eyez;
 
 void main() {
   vec4 pos = in_pos + camera;
   v_view = vec3(0.0);
   v_depthfn = vec3(0.0);
+  v_eyez = immersive.x != 0.0 ? 1.0 : 0.0;
   if (immersive.x != 0.0) {
     vec3 v = vec3(unproject.x * pos.x + unproject.y * pos.w, unproject.z * pos.y + unproject.w * pos.w, -pos.w);
     // The depth is the game's function of the view depth (its fog, its depth

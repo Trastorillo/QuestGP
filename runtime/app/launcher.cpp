@@ -65,6 +65,7 @@ extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsig
                                 unsigned tag);
 
 extern "C" void opengp_xr_set_menu(bool open);
+extern "C" void opengp_xr_depth(const unsigned short* depth, unsigned width, unsigned height, unsigned tag);
 #endif
 
 namespace app {
@@ -801,6 +802,7 @@ int run(const Game& game, int argc, char** argv) {
     xr = opengp_xr_active(&xr_width, &xr_height);
     if (xr) {
       renderer.set_xr_output(opengp_xr_frame, xr_width, xr_height);
+      renderer.set_xr_depth_output(opengp_xr_depth);
       // The Quest's GPU: a shader per GX configuration, not the ubershader.
       if (!std::getenv("OPENGP_UBERSHADER")) renderer.set_specialise(true);
     }
@@ -1021,6 +1023,7 @@ int run(const Game& game, int argc, char** argv) {
             if (vr_view.screen_distance != seen.screen_distance) merged.screen_distance = vr_view.screen_distance;
             if (vr_view.refresh != seen.refresh) merged.refresh = vr_view.refresh;
             if (vr_view.draw_around != seen.draw_around) merged.draw_around = vr_view.draw_around;
+            if (vr_view.reprojection != seen.reprojection) merged.reprojection = vr_view.reprojection;
             opengp_xr_set_view(&merged);
             opengp_xr_get_view(&now);
           }
@@ -1034,6 +1037,7 @@ int run(const Game& game, int argc, char** argv) {
           p.camera = now.camera;
           renderer.set_stereo(p);
           renderer.set_debug_no_depth(now.debug_depth == 1);
+          renderer.set_eye_depth(now.reprojection != 0 && now.mode != 0);
           // Immersive: the latest eyes; the kart 1.6 m away at world scale 1.
           OpengpXrEyes eyes{};
           // The 3D window (mode 1): the same path, through the window, the

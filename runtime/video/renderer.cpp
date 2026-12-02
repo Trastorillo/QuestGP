@@ -253,6 +253,14 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
     xr_menu_texture_ = SDL_CreateGPUTexture(device_, &t);
     SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 3 * xr_width_ * xr_height_ * 4, 0};
     for (XrSlot& slot : xr_slots_) slot.transfer = SDL_CreateGPUTransferBuffer(device_, &info);
+    // The eyes' depth (set_xr_depth_output): half size, half floats.
+    t.format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
+    t.width = xr_width_ / 2;
+    t.height = xr_height_ / 2;
+    xr_depth_[0] = SDL_CreateGPUTexture(device_, &t);
+    xr_depth_[1] = SDL_CreateGPUTexture(device_, &t);
+    SDL_GPUTransferBufferCreateInfo dinfo{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 2 * (xr_width_ / 2) * (xr_height_ / 2) * 2, 0};
+    for (XrSlot& slot : xr_slots_) slot.depth_transfer = SDL_CreateGPUTransferBuffer(device_, &dinfo);
     if (!xr_texture_ || !xr_texture_right_ || !xr_menu_texture_ || !xr_slots_[kXrSlots - 1].transfer) {
       *error = std::string("could not create the headset's image: ") + SDL_GetError();
       return false;
@@ -318,6 +326,7 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
   else if (xr_sink_) present_pipeline_ = fullscreen_pipeline(blit_fs_, kColorFormat);
   read_color_pipeline_ = fullscreen_pipeline(sample_fs_, kColorFormat);
   read_depth_pipeline_ = fullscreen_pipeline(sample_fs_, SDL_GPU_TEXTUREFORMAT_R32_FLOAT);
+  if (xr_sink_) eyez_pipeline_ = fullscreen_pipeline(blit_fs_, SDL_GPU_TEXTUREFORMAT_R16_FLOAT);
   if (!copy_pipeline_ || !capture_pipeline_ || ((window_ || xr_sink_) && !present_pipeline_) || !read_color_pipeline_ ||
       !read_depth_pipeline_) {
     *error = std::string("could not create pipelines: ") + SDL_GetError();
@@ -369,6 +378,9 @@ bool Renderer::resize_efb(u32 width) {
   end_pass();
   if (efb_color_) SDL_ReleaseGPUTexture(device_, efb_color_);
   if (efb_depth_) SDL_ReleaseGPUTexture(device_, efb_depth_);
+  if (efb_eyez_) SDL_ReleaseGPUTexture(device_, efb_eyez_);
+  efb_eyez_ = nullptr;
+  eyez_initialised_ = false;
   scale_ = scale;
   efb_logical_width_ = width;
   efb_width_ = width * scale_;
@@ -385,6 +397,11 @@ bool Renderer::resize_efb(u32 width) {
   t.format = kDepthFormat;
   t.usage = SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
   efb_depth_ = SDL_CreateGPUTexture(device_, &t);
+  if (xr_sink_) {
+    t.format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
+    t.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+    efb_eyez_ = SDL_CreateGPUTexture(device_, &t);
+  }
   efb_initialised_ = false;
   return efb_color_ && efb_depth_;
 }
@@ -565,15 +582,22 @@ SDL_GPUGraphicsPipeline* Renderer::make_tev_pipeline(u32 k, SDL_GPUShader* fragm
   p.depth_stencil_state.enable_depth_test = field(k, 17, 1);
   p.depth_stencil_state.compare_op = static_cast<SDL_GPUCompareOp>(SDL_GPU_COMPAREOP_NEVER + field(k, 18, 3));
   p.depth_stencil_state.enable_depth_write = field(k, 17, 1) && field(k, 21, 1);
-  p.target_info.color_target_descriptions = &target;
-  p.target_info.num_color_targets = 1;
+  // Bit 31 (not a GX bit): the EFB's second target, the eye's depth
+  // (mrt_), written where the colour is replaced (or with the depth).
+  SDL_GPUColorTargetDescription targets[2] = {target, {}};
+  targets[1].format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
+  targets[1].blend_state.enable_color_write_mask = true;
+  targets[1].blend_state.color_write_mask =
+      field(k, 15, 1) && (!field(k, 0, 1) || p.depth_stencil_state.enable_depth_write) ? SDL_GPU_COLORCOMPONENT_R : 0;
+  p.target_info.color_target_descriptions = targets;
+  p.target_info.num_color_targets = field(k, 31, 1) ? 2 : 1;
   p.target_info.depth_stencil_format = kDepthFormat;
   p.target_info.has_depth_stencil_target = true;
   return SDL_CreateGPUGraphicsPipeline(device_, &p);
 }
 
 SDL_GPUGraphicsPipeline* Renderer::clear_pipeline(bool color, bool alpha, bool depth) {
-  const u32 key = u32{color} | (u32{alpha} << 1) | (u32{depth} << 2);
+  const u32 key = u32{color} | (u32{alpha} << 1) | (u32{depth} << 2) | (u32{mrt_} << 3);
   if (auto it = clear_pipelines_.find(key); it != clear_pipelines_.end()) return it->second;
   SDL_GPUColorTargetDescription target{};
   target.format = kColorFormat;
@@ -590,8 +614,13 @@ SDL_GPUGraphicsPipeline* Renderer::clear_pipeline(bool color, bool alpha, bool d
   p.depth_stencil_state.enable_depth_test = depth;
   p.depth_stencil_state.enable_depth_write = depth;
   p.depth_stencil_state.compare_op = SDL_GPU_COMPAREOP_ALWAYS;
-  p.target_info.color_target_descriptions = &target;
-  p.target_info.num_color_targets = 1;
+  // The eyes' depth (mrt_): cleared with the depth, to nothing (0).
+  SDL_GPUColorTargetDescription targets[2] = {target, {}};
+  targets[1].format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
+  targets[1].blend_state.enable_color_write_mask = true;
+  targets[1].blend_state.color_write_mask = depth ? SDL_GPU_COLORCOMPONENT_R : 0;
+  p.target_info.color_target_descriptions = targets;
+  p.target_info.num_color_targets = mrt_ ? 2 : 1;
   p.target_info.depth_stencil_format = kDepthFormat;
   p.target_info.has_depth_stencil_target = true;
   SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &p);
@@ -739,7 +768,16 @@ void Renderer::begin_efb(SDL_GPUCommandBuffer* cmd) {
   depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
   depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
   efb_initialised_ = true;
-  pass_ = SDL_BeginGPURenderPass(cmd, &color, 1, &depth);
+  // The eyes' depth (mrt_): the second target, kept as the colour is.
+  SDL_GPUColorTargetInfo targets[2] = {color, {}};
+  if (mrt_) {
+    targets[1].texture = efb_eyez_;
+    targets[1].load_op = eyez_initialised_ ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+    targets[1].clear_color = {0, 0, 0, 0};
+    targets[1].store_op = SDL_GPU_STOREOP_STORE;
+    eyez_initialised_ = true;
+  }
+  pass_ = SDL_BeginGPURenderPass(cmd, targets, mrt_ ? 2 : 1, &depth);
   pass_is_efb_ = true;
   bound_pipeline_ = nullptr;
   stereo_pushed_ = false;
@@ -769,11 +807,13 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   const gx::DrawState& s = f.states[d.state];
   const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && d.near_camera;
   gx::PipelineKey key = s.pipeline;
+  if (mrt_) key.bits |= 1u << 31;
+  gx::PipelineKey memo_key = key;
   if (immersive_depth) key.bits |= 1u << 30;
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
   if (specialise_ && !msl_ && d.state < spec_memo_.size() && !immersive_depth) {
     SDL_GPUGraphicsPipeline*& memo = spec_memo_[d.state];
-    if (memo == reinterpret_cast<SDL_GPUGraphicsPipeline*>(1)) memo = specialised(s.pipeline, f.uniforms[s.uniforms]);
+    if (memo == reinterpret_cast<SDL_GPUGraphicsPipeline*>(1)) memo = specialised(memo_key, f.uniforms[s.uniforms]);
     pipeline = memo;
   } else if (specialise_ && !msl_ && immersive_depth) {
     pipeline = specialised(key, f.uniforms[s.uniforms]);
@@ -1056,6 +1096,21 @@ void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
     SDL_GPUTextureTransferInfo dst{slot.transfer, e * xr_width_ * 4, row, xr_height_};
     SDL_DownloadFromGPUTexture(copy, &src, &dst);
   }
+  // The eyes' depth, with the picture it goes with.
+  slot.depth = xr_depth_frame_ && xr_tag_frame_ && slot.depth_transfer;
+  if (slot.depth) {
+    const u32 dw = xr_width_ / 2, dh = xr_height_ / 2;
+    for (u32 e = 0; e < 2; ++e) {
+      SDL_GPUTextureRegion src{};
+      src.texture = xr_depth_[e];
+      src.w = dw;
+      src.h = dh;
+      src.d = 1;
+      SDL_GPUTextureTransferInfo dst{slot.depth_transfer, e * dw * 2, 2 * dw, dh};
+      SDL_DownloadFromGPUTexture(copy, &src, &dst);
+    }
+  }
+  xr_depth_frame_ = false;
   SDL_EndGPUCopyPass(copy);
   slot.stereo = xr_stereo_frame_;
   slot.menu = xr_menu_frame_;
@@ -1083,11 +1138,37 @@ void Renderer::xr_deliver(bool wait_all) {
     if (!newest || slot.serial > newest->serial) newest = &slot;
   }
   if (!newest) return;
+  if (newest->depth && xr_depth_sink_) {
+    if (const void* p = SDL_MapGPUTransferBuffer(device_, newest->depth_transfer, false)) {
+      xr_depth_sink_(static_cast<const u16*>(p), 2 * (xr_width_ / 2), xr_height_ / 2, newest->tag);
+      SDL_UnmapGPUTransferBuffer(device_, newest->depth_transfer);
+    }
+  }
   if (const void* p = SDL_MapGPUTransferBuffer(device_, newest->transfer, false)) {
     const u32 panels = (newest->stereo ? 2 : 1) + (newest->menu ? 1 : 0);
     xr_sink_(static_cast<const u8*>(p), panels * xr_width_, xr_height_, newest->stereo, newest->menu, newest->tag);
     SDL_UnmapGPUTransferBuffer(device_, newest->transfer);
   }
+}
+
+// The eye's depth (mrt_), after its pass: the EFB's second target over the
+// XFB copy's rectangle (what the eye's picture shows), at half size.
+void Renderer::eye_depth(SDL_GPUCommandBuffer* cmd, int eye) {
+  SDL_GPUColorTargetInfo target{};
+  target.texture = xr_depth_[eye > 0 ? 1 : 0];
+  target.load_op = SDL_GPU_LOADOP_DONT_CARE;
+  target.store_op = SDL_GPU_STOREOP_STORE;
+  SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
+  if (!pass) return;
+  SDL_BindGPUGraphicsPipeline(pass, eyez_pipeline_);
+  SDL_GPUTextureSamplerBinding src{efb_eyez_, nearest_};
+  SDL_BindGPUFragmentSamplers(pass, 0, &src, 1);
+  const FullscreenUniforms vs{{xfb_src_[0], xfb_src_[1], xfb_src_[2], xfb_src_[3]}, {0, 0, 0, 0}};
+  SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
+  stereo_pushed_ = false;
+  SDL_DrawGPUPrimitives(pass, 3, 1, 0, 0);
+  SDL_EndGPURenderPass(pass);
+  if (eye > 0) xr_depth_frame_ = true;
 }
 
 void Renderer::keep_left_xfb(SDL_GPUCommandBuffer* cmd, const Texture& xfb) {
@@ -1382,6 +1463,21 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     }
   }
   immersive_last_tag_ = immersive_frame_ ? immersive_tag_ : 0;
+  // The eyes' depth for the reprojection: the immersive and window frames,
+  // while the headset asks for it.
+  mrt_ = immersive_frame_ && eye_depth_want_ && xr_depth_sink_ && efb_eyez_ && eyez_pipeline_ && xr_depth_[0] &&
+         xr_depth_[1];
+  xr_depth_frame_ = false;
+  if (mrt_) {
+    for (const gx::CopyCmd& c : f.copies) {
+      if (c.dest != f.xfb || c.src_width == 0 || c.src_height == 0) continue;
+      const float E = static_cast<float>(f.efb_width), H = static_cast<float>(gx::kEfbHeight);
+      xfb_src_[0] = c.src_x / E;
+      xfb_src_[1] = c.src_y / H;
+      xfb_src_[2] = (c.src_x + c.src_width) / E;
+      xfb_src_[3] = (c.src_y + c.src_height) / H;
+    }
+  }
   // The games' culling keeps what is near the camera whatever the side
   // (gx::Frontend::g_cull_margin): immersive, within twice the kart's
   // distance; with the camera moved back (any mode), what lies between it
@@ -1462,12 +1558,14 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     end_pass();
     xfb = f.xfb ? textures_.find(f.xfb) : textures_.end();
     if (stereo && xfb != textures_.end() && xfb->second.texture) {
+      if (mrt_) eye_depth(cmd, eye_);
       present(cmd, &xfb->second, f.xfb_aspect, eye_, pass == passes - 1);
       if (pass == 0) keep_left_xfb(cmd, xfb->second);
     }
   }
   last_stereo_ = stereo;
   eye_ = 0;
+  mrt_ = false;
 
   if (xfb != textures_.end() && xfb->second.texture) {
     if ((window_ || xr_sink_) && present_xfb && !stereo) present(cmd, &xfb->second, f.xfb_aspect);
