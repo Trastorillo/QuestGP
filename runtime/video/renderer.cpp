@@ -588,7 +588,9 @@ SDL_GPUGraphicsPipeline* Renderer::make_tev_pipeline(u32 k, SDL_GPUShader* fragm
   targets[1].format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
   targets[1].blend_state.enable_color_write_mask = true;
   targets[1].blend_state.color_write_mask =
-      field(k, 15, 1) && (!field(k, 0, 1) || p.depth_stencil_state.enable_depth_write) ? SDL_GPU_COLORCOMPONENT_R : 0;
+      field(k, 15, 1) && (field(k, 29, 1) || !field(k, 0, 1) || p.depth_stencil_state.enable_depth_write)
+          ? SDL_GPU_COLORCOMPONENT_R
+          : 0;
   p.target_info.color_target_descriptions = targets;
   p.target_info.num_color_targets = field(k, 31, 1) ? 2 : 1;
   p.target_info.depth_stencil_format = kDepthFormat;
@@ -808,6 +810,9 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && d.near_camera;
   gx::PipelineKey key = s.pipeline;
   if (mrt_) key.bits |= 1u << 31;
+  // Bit 29: the eye's depth written wherever the colour is, blended or not
+  // (what is not the eye's 3D: the 2D on the window writes its "none").
+  if (mrt_ && !(immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_)) key.bits |= 1u << 29;
   gx::PipelineKey memo_key = key;
   if (immersive_depth) key.bits |= 1u << 30;
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
@@ -1467,6 +1472,7 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   // while the headset asks for it.
   mrt_ = immersive_frame_ && eye_depth_want_ && xr_depth_sink_ && efb_eyez_ && eyez_pipeline_ && xr_depth_[0] &&
          xr_depth_[1];
+  if (!mrt_) eyez_initialised_ = false;  // cleared again when it comes back
   xr_depth_frame_ = false;
   if (mrt_) {
     for (const gx::CopyCmd& c : f.copies) {
@@ -1548,7 +1554,12 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
           begin_efb(cmd);
           clear(f.clears[c.index]);
           break;
-        case gx::Command::Type::Copy: copy(cmd, f.copies[c.index]); break;
+        case gx::Command::Type::Copy:
+          copy(cmd, f.copies[c.index]);
+          // The eye's depth as the picture has it: at its XFB copy (the
+          // copy's clear comes right after it in the same pass).
+          if (mrt_ && eye_ != 0 && f.copies[c.index].dest == f.xfb) eye_depth(cmd, eye_);
+          break;
         case gx::Command::Type::Readback:
           if (pass == 0) read_efb(cmd, f.readbacks[c.index]);
           break;
@@ -1558,7 +1569,6 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     end_pass();
     xfb = f.xfb ? textures_.find(f.xfb) : textures_.end();
     if (stereo && xfb != textures_.end() && xfb->second.texture) {
-      if (mrt_) eye_depth(cmd, eye_);
       present(cmd, &xfb->second, f.xfb_aspect, eye_, pass == passes - 1);
       if (pass == 0) keep_left_xfb(cmd, xfb->second);
     }

@@ -1045,15 +1045,22 @@ void frame() {
     if (XR_SUCCEEDED(xrAcquireSwapchainImage(g_xr.swapchain, &ai, &index))) {
       XrSwapchainImageWaitInfo swi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
       swi.timeout = 100'000'000;
-      if (XR_SUCCEEDED(xrWaitSwapchainImage(g_xr.swapchain, &swi))) {
+      XrResult waited;
+      int tries = 0;
+      do waited = xrWaitSwapchainImage(g_xr.swapchain, &swi);
+      while (waited == XR_TIMEOUT_EXPIRED && ++tries < 20);
+      if (waited != XR_SUCCESS) check(waited, "xrWaitSwapchainImage");  // still acquired (as upload_picture)
+      if (waited == XR_SUCCESS) {
         reproj::Eye now[2];
         for (int e = 0; e < 2; ++e) now[e] = {g_now_eyes.pose[e], g_now_eyes.fov[e], g_now_eyes.plane[e]};
         reproj::render(g_xr.images[index].image, 3 * kWidth, kHeight, now);
-        reprojected = true;
+        glFlush();
+        XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+        if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) {
+          reprojected = true;
+          g_xr.image_released = true;
+        }
       }
-      XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
-      if (!check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) reprojected = false;
-      else g_xr.image_released = true;
     }
   }
   // One quad for both eyes, or one per eye (the 3D screen: each its half).
@@ -1280,11 +1287,12 @@ extern "C" void opengp_xr_depth(const unsigned short* depth, unsigned width, uns
   for (unsigned y = 0; y < height; ++y)
     std::memcpy(g_depth_write.data() + std::size_t{height - 1 - y} * width, depth + std::size_t{y} * width,
                 std::size_t{width} * 2);
+  // Kept until its picture comes (opengp_xr_frame, the same thread), which
+  // publishes both at once.
+  g_depth_write_tag = tag;
   std::lock_guard lock(g_frame_mutex);
   if (g_depth_ready.size() != n) g_depth_ready.assign(n, 0);
   if (g_depth_upload.size() != n) g_depth_upload.assign(n, 0);
-  std::swap(g_depth_write, g_depth_ready);
-  g_depth_ready_tag = tag;
   g_depth_w = width;
   g_depth_h = height;
 }
@@ -1305,6 +1313,13 @@ extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsig
     g_ready_stereo = stereo;
     g_ready_menu = menu;
     g_ready_tag = tag;
+    if (tag && g_depth_write_tag == tag && g_depth_write.size() == g_depth_ready.size()) {
+      std::swap(g_depth_write, g_depth_ready);
+      g_depth_ready_tag = tag;
+    } else {
+      g_depth_ready_tag = 0;
+    }
+    g_depth_write_tag = 0;
     g_ready_new = true;
   }
   g_frames_in.fetch_add(1);
