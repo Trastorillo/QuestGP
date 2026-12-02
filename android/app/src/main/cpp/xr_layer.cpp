@@ -56,7 +56,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <cstdio>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -69,11 +71,15 @@ namespace {
 // The picture the renderer hands over: 4:3 like the arcade's monitor, big
 // enough for the menu's text.
 constexpr unsigned kWidth = 1440, kHeight = 1080;
+// The virtual room's image per eye (plain walls and posters: less than the
+// display's own).
+constexpr unsigned kRoomSize = 1280;
 
 struct Config {
   float screen_width = 4.0f;
   float screen_distance = 3.2f;
   float screen_height = 0.0f;
+  float screen_x = 0.0f;  // metres to the right (both grips move the screen)
   float refresh = 90.0f;
   float wheel_degrees = 75.0f;
   bool stereo = true;
@@ -89,6 +95,8 @@ struct Config {
   int draw_around = 1;
   int debug_depth = 0;
   int reprojection = 1;
+  int backdrop = 0;  // 0 the room, 1 the virtual room, 2 dark (OpengpXrView::backdrop)
+  bool cpu_boost = false;  // the CPU at its boost level (faster, hotter)
   bool enabled = true;
 };
 
@@ -111,6 +119,7 @@ Config read_config(const std::string& path) {
     if (key == "screen_width" && v > 0.2f) c.screen_width = std::min(v, 30.0f);
     else if (key == "screen_distance" && v > 0.2f) c.screen_distance = std::min(v, 50.0f);
     else if (key == "screen_height") c.screen_height = std::clamp(v, -5.0f, 5.0f);
+    else if (key == "screen_x") c.screen_x = std::clamp(v, -10.0f, 10.0f);
     else if (key == "refresh" && v > 0) c.refresh = v;
     else if (key == "wheel_degrees" && v > 10) c.wheel_degrees = std::min(v, 360.0f);
     else if (key == "xr") c.enabled = v != 0.0f;
@@ -123,6 +132,8 @@ Config read_config(const std::string& path) {
     else if (key == "draw_around") c.draw_around = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "debug_depth") c.debug_depth = static_cast<int>(v);
     else if (key == "reprojection") c.reprojection = v != 0.0f ? 1 : 0;
+    else if (key == "backdrop") c.backdrop = std::clamp(static_cast<int>(v), 0, 2);
+    else if (key == "cpu_boost") c.cpu_boost = v != 0.0f;
     else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
   return c;
@@ -151,7 +162,8 @@ struct EyePair {
   float plane[2] = {0.0f, 0.0f};  // the window's plane along each eye's view axis (m); 0 immersive
 };
 std::mutex g_eyes_mutex;
-EyePair g_eye_ring[16];
+constexpr unsigned kEyeRing = 64;  // ~0.7 s of headset frames: a slow picture (high resolution) still finds its eyes
+EyePair g_eye_ring[kEyeRing];
 unsigned g_eye_tag = 0;
 OpengpXrEyes g_eyes_latest{};
 EyePair g_shown_eyes;  // the shown picture's (the layer's thread)
@@ -206,7 +218,20 @@ float kart_disparity(const OpengpXrView&) { return 0.0f; }
 // The world's scale on the screen: the screen closer and smaller by it, the
 // same angle, so the scene behind it (the kart on its plane) is seen nearer
 // and smaller, a model; 1: as set. The immersive mode scales the world itself.
-float screen_scale(const OpengpXrView& v) { return v.mode == 2 ? 1.0f : std::clamp(v.world_scale, 0.25f, 1.0f); }
+// The race is on screen (the launcher, from the game's scene): the immersive
+// mode is only for it; the menus' 3D is drawn wrong in it, so they get the
+// 3D window instead. True until told (a game that cannot say).
+std::atomic<bool> g_on_track{true};
+
+// The mode in effect: the immersive mode (2) is the 3D window (1) off the track.
+int shown_mode(const OpengpXrView& v) { return v.mode == 2 && !g_on_track.load() ? 1 : v.mode; }
+
+float screen_scale(const OpengpXrView& v) { return shown_mode(v) == 2 ? 1.0f : std::clamp(v.world_scale, 0.25f, 1.0f); }
+
+// The game's picture's shape on the screen and in the 3D window (width /
+// height; the launcher: 16:9 off the track by default, the picture squeezed
+// into the 4:3 image and widened again by the screen's shape).
+std::atomic<float> g_picture_aspect{4.0f / 3.0f};
 
 OpengpXrView view_copy() {
   std::lock_guard lock(g_view_mutex);
@@ -252,6 +277,7 @@ void save_xr_values(const std::vector<std::pair<std::string, std::string>>& valu
 std::atomic<unsigned> g_frames_in{0};
 std::atomic<unsigned long long> g_sink_ns{0}, g_upload_ns{0};  // time in opengp_xr_frame / upload_picture
 std::atomic<unsigned> g_uploads{0};
+std::atomic<unsigned> g_headset_frames{0};  // frames ended (the launcher's dynamic resolution)
 
 // --- The session -------------------------------------------------------------
 
@@ -292,6 +318,33 @@ struct Xr {
   PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh = nullptr;
   PFN_xrPerfSettingsSetPerformanceLevelEXT perf_level = nullptr;
   bool has_refresh = false, has_perf = false;
+
+  // The room around the screen (XR_FB_passthrough) while it is not the
+  // immersive mode; paused in it (the cameras cost GPU time).
+  bool has_passthrough = false;
+  XrPassthroughFB passthrough = XR_NULL_HANDLE;
+  XrPassthroughLayerFB passthrough_layer = XR_NULL_HANDLE;
+  bool passthrough_running = false;
+  PFN_xrCreatePassthroughFB create_passthrough = nullptr;
+  PFN_xrCreatePassthroughLayerFB create_passthrough_layer = nullptr;
+  PFN_xrPassthroughStartFB passthrough_start = nullptr;
+  PFN_xrPassthroughPauseFB passthrough_pause = nullptr;
+
+  // XR_FB_composition_layer_settings: the compositor supersamples and
+  // sharpens the picture's layers (the screen is a quad far smaller or larger
+  // on the display than the picture), at a little of its own GPU time.
+  bool has_layer_settings = false;
+
+  // The virtual room: the room's walls, floor and ceiling (XR_FB_scene and
+  // the spatial entities it needs) and its own swapchain (both eyes).
+  bool has_scene = false;
+  PFN_xrQuerySpacesFB query_spaces = nullptr;
+  PFN_xrRetrieveSpaceQueryResultsFB retrieve_spaces = nullptr;
+  PFN_xrGetSpaceSemanticLabelsFB space_labels = nullptr;
+  PFN_xrGetSpaceBoundingBox2DFB space_box = nullptr;
+  PFN_xrGetSpaceComponentStatusFB space_component = nullptr;
+  XrSwapchain room_swapchain = XR_NULL_HANDLE;
+  std::vector<XrSwapchainImageOpenGLESKHR> room_images;
 };
 
 Xr g_xr;
@@ -357,6 +410,21 @@ bool create_instance() {
   if (g_xr.has_refresh) exts.push_back(XR_FB_DISPLAY_REFRESH_RATE_EXTENSION_NAME);
   g_xr.has_perf = has(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
   if (g_xr.has_perf) exts.push_back(XR_EXT_PERFORMANCE_SETTINGS_EXTENSION_NAME);
+  g_xr.has_passthrough = has(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+  if (g_xr.has_passthrough) exts.push_back(XR_FB_PASSTHROUGH_EXTENSION_NAME);
+  g_xr.has_layer_settings = has(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+  if (g_xr.has_layer_settings) exts.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
+  XRLOG("compositor super sampling: %s", g_xr.has_layer_settings ? "yes" : "no");
+  g_xr.has_scene = has(XR_FB_SPATIAL_ENTITY_EXTENSION_NAME) && has(XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME) &&
+                   has(XR_FB_SCENE_EXTENSION_NAME);
+  if (g_xr.has_scene) {
+    exts.push_back(XR_FB_SPATIAL_ENTITY_EXTENSION_NAME);
+    exts.push_back(XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME);
+    exts.push_back(XR_FB_SCENE_EXTENSION_NAME);
+    if (has(XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME)) exts.push_back(XR_FB_SPATIAL_ENTITY_STORAGE_EXTENSION_NAME);
+    if (has(XR_FB_SPATIAL_ENTITY_CONTAINER_EXTENSION_NAME)) exts.push_back(XR_FB_SPATIAL_ENTITY_CONTAINER_EXTENSION_NAME);
+  }
+  XRLOG("room layout (scene): %s", g_xr.has_scene ? "yes" : "no");
 
   XrInstanceCreateInfoAndroidKHR android{XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
   android.applicationVM = vm;
@@ -391,7 +459,605 @@ bool create_instance() {
   if (g_xr.has_perf)
     xrGetInstanceProcAddr(g_xr.instance, "xrPerfSettingsSetPerformanceLevelEXT",
                           reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.perf_level));
+  if (g_xr.has_passthrough) {
+    xrGetInstanceProcAddr(g_xr.instance, "xrCreatePassthroughFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.create_passthrough));
+    xrGetInstanceProcAddr(g_xr.instance, "xrCreatePassthroughLayerFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.create_passthrough_layer));
+    xrGetInstanceProcAddr(g_xr.instance, "xrPassthroughStartFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.passthrough_start));
+    xrGetInstanceProcAddr(g_xr.instance, "xrPassthroughPauseFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.passthrough_pause));
+  }
+  if (g_xr.has_scene) {
+    xrGetInstanceProcAddr(g_xr.instance, "xrQuerySpacesFB", reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.query_spaces));
+    xrGetInstanceProcAddr(g_xr.instance, "xrRetrieveSpaceQueryResultsFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.retrieve_spaces));
+    xrGetInstanceProcAddr(g_xr.instance, "xrGetSpaceSemanticLabelsFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.space_labels));
+    xrGetInstanceProcAddr(g_xr.instance, "xrGetSpaceBoundingBox2DFB", reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.space_box));
+    xrGetInstanceProcAddr(g_xr.instance, "xrGetSpaceComponentStatusFB",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.space_component));
+  }
   return true;
+}
+
+// The room around the screen: created paused, started by the frames that
+// want it (set_passthrough).
+void create_passthrough() {
+  if (!g_xr.create_passthrough || !g_xr.create_passthrough_layer || !g_xr.passthrough_start || !g_xr.passthrough_pause)
+    return;
+  XrPassthroughCreateInfoFB pci{XR_TYPE_PASSTHROUGH_CREATE_INFO_FB};
+  if (!check(g_xr.create_passthrough(g_xr.session, &pci, &g_xr.passthrough), "xrCreatePassthroughFB")) return;
+  XrPassthroughLayerCreateInfoFB lci{XR_TYPE_PASSTHROUGH_LAYER_CREATE_INFO_FB};
+  lci.passthrough = g_xr.passthrough;
+  lci.flags = XR_PASSTHROUGH_IS_RUNNING_AT_CREATION_BIT_FB;
+  lci.purpose = XR_PASSTHROUGH_LAYER_PURPOSE_RECONSTRUCTION_FB;
+  if (!check(g_xr.create_passthrough_layer(g_xr.session, &lci, &g_xr.passthrough_layer), "xrCreatePassthroughLayerFB"))
+    g_xr.passthrough_layer = XR_NULL_HANDLE;
+  else
+    XRLOG("passthrough: ready");
+}
+
+// Whether the room is seen (true: started, false: paused); true when it is.
+bool set_passthrough(bool on) {
+  if (!g_xr.passthrough_layer) return false;
+  if (on != g_xr.passthrough_running) {
+    const XrResult r = on ? g_xr.passthrough_start(g_xr.passthrough) : g_xr.passthrough_pause(g_xr.passthrough);
+    if (check(r, on ? "xrPassthroughStartFB" : "xrPassthroughPauseFB")) g_xr.passthrough_running = on;
+  }
+  return g_xr.passthrough_running;
+}
+
+// --- The virtual room: the player's room, tiled, with the game's posters -----
+//
+// Around the screen and the 3D window instead of the passthrough (backdrop
+// 1): the room's own walls, floor and ceiling (the headset's room layout,
+// XR_FB_scene; a box around the player without one) covered in white tiles,
+// with screens the game has shown (its title, menus, a race, the results)
+// hung on the walls as posters. Drawn by this layer's context into its own
+// swapchain, both eyes, every headset frame (flat colours: a little GPU
+// time, far less than the cameras' passthrough).
+
+std::atomic<int> g_scene{-1};                 // the launcher: GameStatus::scene
+std::atomic<unsigned long long> g_scene_since{0};
+std::atomic<int> g_scene_permission{0};       // 0 not asked, 1 asked, 2 granted, 3 refused
+
+enum PlaneKind { kFloor, kCeiling, kWall };
+
+struct Plane {
+  XrSpace space = XR_NULL_HANDLE;
+  PlaneKind kind = kWall;
+  XrRect2Df box{};
+  XrPosef pose{};
+  bool located = false;
+};
+
+constexpr int kPosters = 4;  // the title, the menus, a race, the results
+constexpr unsigned kPosterW = kWidth / 2, kPosterH = kHeight / 2;
+
+struct Poster {
+  GLuint tex = 0;
+  float aspect = 4.0f / 3.0f;
+  bool have = false;
+  bool taken = false;  // this session
+};
+
+struct Room {
+  bool query_started = false, query_done = false;
+  XrAsyncRequestIdFB request = 0;
+  std::vector<Plane> planes;
+  unsigned locate_in = 0;
+  GLuint program = 0, vao = 0, vbo = 0, fbo = 0, depth = 0;
+  GLint u_vp = -1, u_mode = -1, u_tex = -1;
+  bool gl_tried = false, gl_ok = false;
+  Poster posters[kPosters];
+  bool posters_loaded = false;
+  XrView views[2] = {{XR_TYPE_VIEW}, {XR_TYPE_VIEW}};
+  bool views_ok = false;
+  bool logged = false;
+};
+Room g_room;
+
+void SDLCALL scene_permission(void*, const char*, bool granted) {
+  g_scene_permission = granted ? 2 : 3;
+  XRLOG("room layout permission: %s", granted ? "granted" : "refused");
+}
+
+void room_results(XrAsyncRequestIdFB request) {
+  if (!g_xr.retrieve_spaces || request != g_room.request) return;
+  XrSpaceQueryResultsFB res{XR_TYPE_SPACE_QUERY_RESULTS_FB};
+  if (!check(g_xr.retrieve_spaces(g_xr.session, request, &res), "xrRetrieveSpaceQueryResultsFB")) return;
+  std::vector<XrSpaceQueryResultFB> found(res.resultCountOutput);
+  res.resultCapacityInput = res.resultCountOutput;
+  res.results = found.data();
+  if (!check(g_xr.retrieve_spaces(g_xr.session, request, &res), "xrRetrieveSpaceQueryResultsFB")) return;
+  for (const XrSpaceQueryResultFB& r : found) {
+    char labels[256] = "";
+    XrSemanticLabelsFB sl{XR_TYPE_SEMANTIC_LABELS_FB};
+    sl.bufferCapacityInput = sizeof(labels) - 1;
+    sl.buffer = labels;
+    if (!g_xr.space_labels || !XR_SUCCEEDED(g_xr.space_labels(g_xr.session, r.space, &sl))) continue;
+    labels[std::min<uint32_t>(sl.bufferCountOutput, sizeof(labels) - 1)] = 0;
+    Plane p;
+    p.space = r.space;
+    if (std::strstr(labels, "FLOOR")) p.kind = kFloor;
+    else if (std::strstr(labels, "CEILING")) p.kind = kCeiling;
+    else if (std::strstr(labels, "WALL_FACE")) p.kind = kWall;
+    else continue;
+    if (!g_xr.space_box || !XR_SUCCEEDED(g_xr.space_box(g_xr.session, r.space, &p.box))) continue;
+    g_room.planes.push_back(p);
+  }
+}
+
+void room_query_complete(XrResult result) {
+  g_room.query_done = true;
+  int walls = 0, floors = 0, ceilings = 0;
+  for (const Plane& p : g_room.planes) (p.kind == kWall ? walls : p.kind == kFloor ? floors : ceilings)++;
+  XRLOG("room layout: %d walls, %d floors, %d ceilings (%d)%s", walls, floors, ceilings, static_cast<int>(result),
+        walls ? "" : ": a box around the player instead");
+  g_room.locate_in = 0;
+}
+
+// Asks for the room's layout (once the permission is there).
+void room_query() {
+  if (g_room.query_started || !g_xr.has_scene || !g_xr.query_spaces) return;
+  const int perm = g_scene_permission.load();
+  if (perm == 0) {
+    g_scene_permission = 1;
+    if (!SDL_RequestAndroidPermission("com.oculus.permission.USE_SCENE", scene_permission, nullptr))
+      g_scene_permission = 3;
+    return;
+  }
+  if (perm != 2) return;
+  g_room.query_started = true;
+  // (as Meta's samples: the stored spaces, local, those with a 2D bound; a
+  // timeout of 0, the runtime's own; an infinite one failed validation)
+  XrSpaceStorageLocationFilterInfoFB where{XR_TYPE_SPACE_STORAGE_LOCATION_FILTER_INFO_FB};
+  where.location = XR_SPACE_STORAGE_LOCATION_LOCAL_FB;
+  XrSpaceComponentFilterInfoFB filter{XR_TYPE_SPACE_COMPONENT_FILTER_INFO_FB};
+  filter.next = &where;
+  filter.componentType = XR_SPACE_COMPONENT_TYPE_BOUNDED_2D_FB;
+  XrSpaceQueryInfoFB qi{XR_TYPE_SPACE_QUERY_INFO_FB};
+  qi.queryAction = XR_SPACE_QUERY_ACTION_LOAD_FB;
+  qi.maxResultCount = 64;
+  qi.timeout = 0;
+  qi.filter = reinterpret_cast<const XrSpaceFilterInfoBaseHeaderFB*>(&filter);
+  if (!check(g_xr.query_spaces(g_xr.session, reinterpret_cast<const XrSpaceQueryInfoBaseHeaderFB*>(&qi), &g_room.request),
+             "xrQuerySpacesFB"))
+    g_room.query_done = true;
+}
+
+// The planes where they are (they do not move: now and then).
+void room_locate(XrTime time) {
+  if (g_room.locate_in > 0) {
+    --g_room.locate_in;
+    return;
+  }
+  g_room.locate_in = 90;
+  for (Plane& p : g_room.planes) {
+    XrSpaceLocation loc{XR_TYPE_SPACE_LOCATION};
+    if (XR_SUCCEEDED(xrLocateSpace(p.space, g_xr.local, time, &loc)) &&
+        (loc.locationFlags & XR_SPACE_LOCATION_POSITION_VALID_BIT) &&
+        (loc.locationFlags & XR_SPACE_LOCATION_ORIENTATION_VALID_BIT)) {
+      p.pose = loc.pose;
+      p.located = true;
+    }
+  }
+}
+
+XrVector3f rotate(const XrQuaternionf& q, const XrVector3f& v) {
+  // v + 2 w (u x v) + 2 u x (u x v)
+  const XrVector3f u{q.x, q.y, q.z};
+  const XrVector3f t{2 * (u.y * v.z - u.z * v.y), 2 * (u.z * v.x - u.x * v.z), 2 * (u.x * v.y - u.y * v.x)};
+  return {v.x + q.w * t.x + (u.y * t.z - u.z * t.y), v.y + q.w * t.y + (u.z * t.x - u.x * t.z),
+          v.z + q.w * t.z + (u.x * t.y - u.y * t.x)};
+}
+
+const char* const kRoomVs = R"(#version 300 es
+layout(location = 0) in vec3 a_pos;
+layout(location = 1) in vec4 a_uv;     // xy: metres on the plane (a poster: 0..1); zw: the plane's size
+layout(location = 2) in vec2 a_shade;  // x: brightness; y: the tile's size (metres)
+uniform mat4 u_vp;
+out vec4 v_uv;
+out vec2 v_shade;
+void main() {
+  v_uv = a_uv;
+  v_shade = a_shade;
+  gl_Position = u_vp * vec4(a_pos, 1.0);
+}
+)";
+
+const char* const kRoomFs = R"(#version 300 es
+precision highp float;
+in vec4 v_uv;
+in vec2 v_shade;
+uniform int u_mode;  // 0 tiles, 1 a poster, 2 flat (a poster's frame)
+uniform sampler2D u_tex;
+out vec4 o;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+void main() {
+  if (u_mode == 1) { o = vec4(texture(u_tex, v_uv.xy).rgb * 0.9, 1.0); return; }
+  if (u_mode == 2) { o = vec4(vec3(0.02), 1.0); return; }
+  vec2 t = v_uv.xy / v_shade.y;
+  vec2 f = fract(t);
+  vec2 d = min(f, 1.0 - f);
+  vec2 w = max(fwidth(t), vec2(1e-4));
+  const float g = 0.025;  // the grout's half width (of a tile)
+  vec2 a = smoothstep(vec2(g) - w, vec2(g) + w, d);
+  float tile = a.x * a.y;
+  float h = hash(floor(t));
+  // a little glaze toward each tile's middle
+  float glaze = 1.0 + 0.04 * (1.0 - length(f - 0.5) * 1.4);
+  vec3 white = vec3(0.66, 0.67, 0.68) * (0.95 + 0.05 * h) * glaze;
+  vec3 grout = vec3(0.36, 0.36, 0.37);
+  // darker toward the plane's edges (the room's corners)
+  vec2 e = min(v_uv.xy, v_uv.zw - v_uv.xy);
+  float corner = 0.72 + 0.28 * smoothstep(0.0, 0.5, min(e.x, e.y));
+  o = vec4(mix(grout, white, tile) * v_shade.x * corner, 1.0);
+}
+)";
+
+GLuint room_shader(GLenum type, const char* src) {
+  GLuint s = glCreateShader(type);
+  glShaderSource(s, 1, &src, nullptr);
+  glCompileShader(s);
+  GLint ok = 0;
+  glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
+  if (!ok) {
+    char log[512] = "";
+    glGetShaderInfoLog(s, sizeof(log), nullptr, log);
+    XRLOG("room shader: %s", log);
+    glDeleteShader(s);
+    return 0;
+  }
+  return s;
+}
+
+bool room_gl() {
+  if (g_room.gl_tried) return g_room.gl_ok;
+  g_room.gl_tried = true;
+  const GLuint vs = room_shader(GL_VERTEX_SHADER, kRoomVs), fs = room_shader(GL_FRAGMENT_SHADER, kRoomFs);
+  if (!vs || !fs) return false;
+  g_room.program = glCreateProgram();
+  glAttachShader(g_room.program, vs);
+  glAttachShader(g_room.program, fs);
+  glLinkProgram(g_room.program);
+  glDeleteShader(vs);
+  glDeleteShader(fs);
+  GLint ok = 0;
+  glGetProgramiv(g_room.program, GL_LINK_STATUS, &ok);
+  if (!ok) {
+    XRLOG("room program: not linked");
+    return false;
+  }
+  g_room.u_vp = glGetUniformLocation(g_room.program, "u_vp");
+  g_room.u_mode = glGetUniformLocation(g_room.program, "u_mode");
+  g_room.u_tex = glGetUniformLocation(g_room.program, "u_tex");
+  glGenVertexArrays(1, &g_room.vao);
+  glGenBuffers(1, &g_room.vbo);
+  glBindVertexArray(g_room.vao);
+  glBindBuffer(GL_ARRAY_BUFFER, g_room.vbo);
+  constexpr GLsizei stride = 9 * sizeof(float);
+  glEnableVertexAttribArray(0);
+  glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(0));
+  glEnableVertexAttribArray(1);
+  glVertexAttribPointer(1, 4, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(3 * sizeof(float)));
+  glEnableVertexAttribArray(2);
+  glVertexAttribPointer(2, 2, GL_FLOAT, GL_FALSE, stride, reinterpret_cast<void*>(7 * sizeof(float)));
+  glBindVertexArray(0);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glGenFramebuffers(1, &g_room.fbo);
+  glGenRenderbuffers(1, &g_room.depth);
+  glBindRenderbuffer(GL_RENDERBUFFER, g_room.depth);
+  glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, 2 * kRoomSize, kRoomSize);
+  glBindRenderbuffer(GL_RENDERBUFFER, 0);
+  g_room.gl_ok = true;
+  return true;
+}
+
+// --- The posters --------------------------------------------------------------
+
+std::string poster_path(int slot) {
+  const auto slash = g_xr_ini.find_last_of('/');
+  return (slash == std::string::npos ? std::string(".") : g_xr_ini.substr(0, slash)) + "/poster-" +
+         std::to_string(slot) + ".bin";
+}
+
+constexpr uint32_t kPosterMagic = 0x50504F47;  // "GOPP"
+
+void poster_upload(int slot, const unsigned char* rgba, float aspect) {
+  Poster& p = g_room.posters[slot];
+  if (!p.tex) {
+    glGenTextures(1, &p.tex);
+    glBindTexture(GL_TEXTURE_2D, p.tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, kPosterW, kPosterH);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
+  glBindTexture(GL_TEXTURE_2D, p.tex);
+  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+  glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, kPosterW, kPosterH, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  p.aspect = aspect;
+  p.have = true;
+}
+
+void posters_load() {
+  if (g_room.posters_loaded) return;
+  g_room.posters_loaded = true;
+  std::vector<unsigned char> px(static_cast<size_t>(kPosterW) * kPosterH * 4);
+  for (int slot = 0; slot < kPosters; ++slot) {
+    std::ifstream in(poster_path(slot), std::ios::binary);
+    uint32_t head[3] = {};
+    float aspect = 0.0f;
+    if (!in.read(reinterpret_cast<char*>(head), sizeof(head)) || head[0] != kPosterMagic || head[1] != kPosterW ||
+        head[2] != kPosterH || !in.read(reinterpret_cast<char*>(&aspect), sizeof(aspect)) ||
+        !in.read(reinterpret_cast<char*>(px.data()), static_cast<std::streamsize>(px.size())))
+      continue;
+    poster_upload(slot, px.data(), std::clamp(aspect, 1.0f, 4.0f));
+  }
+}
+
+// upload_picture, with each new picture: the screens worth a poster (the
+// scene settled a while, OpenGP's menu not over it, not the immersive mode's
+// picture, not dark), once per session each, halved and kept.
+void poster_capture(const std::vector<unsigned char>& picture, unsigned panels, bool menu) {
+  if (menu || view_copy().backdrop != 1) return;
+  const int scene = g_scene.load();
+  const int slot = scene >= 1 && scene <= 4 ? scene - 1 : -1;  // Attract, Menus, Racing, Finished
+  if (slot < 0 || g_room.posters[slot].taken) return;
+  if (shown_mode(view_copy()) == 2) return;
+  const unsigned long long settle = slot == 2 ? 8000 : 2500;
+  if (now_ms() - g_scene_since.load() < settle) return;
+  if (picture.size() < static_cast<size_t>(panels) * kWidth * kHeight * 4) return;
+  auto px = std::make_shared<std::vector<unsigned char>>(static_cast<size_t>(kPosterW) * kPosterH * 4);
+  const size_t stride = static_cast<size_t>(panels) * kWidth * 4;
+  unsigned long long sum = 0;
+  for (unsigned y = 0; y < kPosterH; ++y) {
+    const unsigned char* r0 = picture.data() + (2 * y) * stride;
+    const unsigned char* r1 = r0 + stride;
+    unsigned char* out = px->data() + static_cast<size_t>(y) * kPosterW * 4;
+    for (unsigned x = 0; x < kPosterW; ++x) {
+      for (int c = 0; c < 3; ++c)
+        out[x * 4 + c] = static_cast<unsigned char>(
+            (r0[x * 8 + c] + r0[x * 8 + 4 + c] + r1[x * 8 + c] + r1[x * 8 + 4 + c] + 2) / 4);
+      out[x * 4 + 3] = 255;
+      sum += out[x * 4 + 1];
+    }
+  }
+  if (sum / (static_cast<unsigned long long>(kPosterW) * kPosterH) < 24) return;  // dark: a fade
+  const float aspect = g_picture_aspect.load();
+  poster_upload(slot, px->data(), aspect);
+  g_room.posters[slot].taken = true;
+  const std::string path = poster_path(slot);
+  XRLOG("poster %d taken (%s)", slot, path.c_str());
+  std::thread([px, path, aspect] {
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    const uint32_t head[3] = {kPosterMagic, kPosterW, kPosterH};
+    out.write(reinterpret_cast<const char*>(head), sizeof(head));
+    out.write(reinterpret_cast<const char*>(&aspect), sizeof(aspect));
+    out.write(reinterpret_cast<const char*>(px->data()), static_cast<std::streamsize>(px->size()));
+  }).detach();
+}
+
+// --- Drawing it -----------------------------------------------------------------
+
+struct RoomVertex {
+  float pos[3];
+  float uv[4];
+  float shade[2];
+};
+
+// A rectangle (local x0..x1, y0..y1 on z = 0 of `pose`) as two triangles.
+void room_quad(std::vector<RoomVertex>& out, const XrPosef& pose, float x0, float y0, float x1, float y1, float z,
+               bool plane_uv, float shade, float tile) {
+  const float w = x1 - x0, h = y1 - y0;
+  const float lx[4] = {x0, x1, x1, x0}, ly[4] = {y0, y0, y1, y1};
+  RoomVertex v[4];
+  for (int i = 0; i < 4; ++i) {
+    const XrVector3f p = rotate(pose.orientation, {lx[i], ly[i], z});
+    v[i].pos[0] = p.x + pose.position.x;
+    v[i].pos[1] = p.y + pose.position.y;
+    v[i].pos[2] = p.z + pose.position.z;
+    if (plane_uv) {
+      v[i].uv[0] = lx[i] - x0;
+      v[i].uv[1] = ly[i] - y0;
+    } else {
+      v[i].uv[0] = (lx[i] - x0) / w;
+      v[i].uv[1] = (ly[i] - y0) / h;
+    }
+    v[i].uv[2] = w;
+    v[i].uv[3] = h;
+    v[i].shade[0] = shade;
+    v[i].shade[1] = tile;
+  }
+  const int order[6] = {0, 1, 2, 0, 2, 3};
+  for (int i : order) out.push_back(v[i]);
+}
+
+// The planes to draw: the room's, or a box around the player.
+std::vector<Plane> room_planes() {
+  std::vector<Plane> planes;
+  for (const Plane& p : g_room.planes)
+    if (p.located) planes.push_back(p);
+  bool walls = false;
+  for (const Plane& p : planes) walls |= p.kind == kWall;
+  if (walls) return planes;
+  // 4 x 4.5 m, 2.5 m high, the player 1.4 m above the floor, the screen's side the far one.
+  planes.clear();
+  const float floor = -1.4f, ceiling = 1.1f, hx = 2.0f, z0 = -3.0f, z1 = 1.5f;
+  const float s = std::sqrt(0.5f);
+  auto add = [&](PlaneKind kind, XrVector3f centre, XrQuaternionf q, float w, float h) {
+    Plane p;
+    p.kind = kind;
+    p.pose = {q, centre};
+    p.box = {{-w / 2, -h / 2}, {w, h}};
+    p.located = true;
+    planes.push_back(p);
+  };
+  const float mid_y = (floor + ceiling) / 2, height = ceiling - floor, mid_z = (z0 + z1) / 2, depth = z1 - z0;
+  add(kWall, {0, mid_y, z0}, {0, 0, 0, 1}, 2 * hx, height);                  // in front
+  add(kWall, {0, mid_y, z1}, {0, 1, 0, 0}, 2 * hx, height);                  // behind
+  add(kWall, {-hx, mid_y, mid_z}, {0, s, 0, s}, depth, height);              // left
+  add(kWall, {hx, mid_y, mid_z}, {0, -s, 0, s}, depth, height);              // right
+  add(kFloor, {0, floor, mid_z}, {-s, 0, 0, s}, 2 * hx, depth);
+  add(kCeiling, {0, ceiling, mid_z}, {s, 0, 0, s}, 2 * hx, depth);
+  return planes;
+}
+
+void room_geometry(std::vector<RoomVertex>& tiles, std::vector<RoomVertex>& frames,
+                   std::vector<std::pair<int, std::vector<RoomVertex>>>& posters) {
+  const std::vector<Plane> planes = room_planes();
+  float floor_y = 1e9f;
+  for (const Plane& p : planes)
+    if (p.kind == kFloor) floor_y = std::min(floor_y, p.pose.position.y);
+  if (floor_y > 1e8f) {
+    for (const Plane& p : planes)
+      if (p.kind == kWall) floor_y = std::min(floor_y, p.pose.position.y + p.box.offset.y);
+  }
+  if (floor_y > 1e8f) floor_y = -1.4f;
+  std::vector<const Plane*> walls;
+  for (const Plane& p : planes) {
+    const float shade = p.kind == kFloor ? 0.78f : p.kind == kCeiling ? 0.92f : 1.0f;
+    const float tile = p.kind == kFloor ? 0.30f : 0.20f;
+    room_quad(tiles, p.pose, p.box.offset.x, p.box.offset.y, p.box.offset.x + p.box.extent.width,
+              p.box.offset.y + p.box.extent.height, 0.0f, true, shade, tile);
+    if (p.kind == kWall) walls.push_back(&p);
+  }
+  // The posters: not on the wall the screen hangs in front of (straight
+  // ahead), the widest walls first.
+  std::vector<const Plane*> free;
+  const Plane* ahead = nullptr;
+  float best = -2.0f;
+  for (const Plane* w : walls) {
+    const XrVector3f n = rotate(w->pose.orientation, {0, 0, 1});
+    const XrVector3f c = w->pose.position;
+    const float len = std::sqrt(c.x * c.x + c.z * c.z);
+    const float facing = len > 0.01f ? -c.z / len : 0.0f;  // how much it is straight ahead
+    (void)n;
+    if (facing > best) {
+      best = facing;
+      ahead = w;
+    }
+  }
+  for (const Plane* w : walls)
+    if (w != ahead || walls.size() == 1) free.push_back(w);
+  std::sort(free.begin(), free.end(),
+            [](const Plane* a, const Plane* b) { return a->box.extent.width > b->box.extent.width; });
+  std::vector<int> have;
+  for (int s = 0; s < kPosters; ++s)
+    if (g_room.posters[s].have) have.push_back(s);
+  if (free.empty() || have.empty()) return;
+  std::vector<int> per_wall(free.size(), 0);
+  for (size_t i = 0; i < have.size(); ++i) ++per_wall[i % free.size()];
+  std::vector<int> placed(free.size(), 0);
+  for (size_t i = 0; i < have.size(); ++i) {
+    const size_t wi = i % free.size();
+    const Plane& w = *free[wi];
+    const int m = per_wall[wi], j = placed[wi]++;
+    const float ww = w.box.extent.width;
+    const float pw = std::min(1.2f, 0.8f * ww / m);
+    const float ph = pw / g_room.posters[have[i]].aspect;
+    const float cx = w.box.offset.x + ww * ((j + 0.5f) / m);
+    // its middle 1.55 m above the floor (the wall's +y is up), within the wall
+    float cy = floor_y + 1.55f - w.pose.position.y;
+    cy = std::clamp(cy, w.box.offset.y + ph / 2 + 0.05f, w.box.offset.y + w.box.extent.height - ph / 2 - 0.05f);
+    // toward the room: the side of the wall the player is on
+    const XrVector3f n = rotate(w.pose.orientation, {0, 0, 1});
+    const XrVector3f to_head{-w.pose.position.x, -w.pose.position.y, -w.pose.position.z};
+    const float side = n.x * to_head.x + n.y * to_head.y + n.z * to_head.z >= 0 ? 1.0f : -1.0f;
+    const float b = 0.04f;  // the frame
+    room_quad(frames, w.pose, cx - pw / 2 - b, cy - ph / 2 - b, cx + pw / 2 + b, cy + ph / 2 + b, 0.006f * side, false,
+              1.0f, 1.0f);
+    std::vector<RoomVertex> quad;
+    room_quad(quad, w.pose, cx - pw / 2, cy - ph / 2, cx + pw / 2, cy + ph / 2, 0.012f * side, false, 1.0f, 1.0f);
+    posters.emplace_back(have[i], std::move(quad));
+  }
+}
+
+// The room for this frame's eyes into its swapchain: false if not drawn.
+bool room_render() {
+  if (!g_xr.room_swapchain || !g_room.views_ok || !room_gl()) return false;
+  posters_load();
+  std::vector<RoomVertex> tiles, frames;
+  std::vector<std::pair<int, std::vector<RoomVertex>>> posters;
+  room_geometry(tiles, frames, posters);
+  if (!g_room.logged) {
+    g_room.logged = true;
+    int n = 0;
+    for (const Poster& p : g_room.posters) n += p.have;
+    XRLOG("virtual room: %zu planes, %d posters", tiles.size() / 6, n);
+  }
+  uint32_t index = 0;
+  XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+  if (!check(xrAcquireSwapchainImage(g_xr.room_swapchain, &ai, &index), "xrAcquireSwapchainImage (room)")) return false;
+  XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+  wi.timeout = 100'000'000;
+  XrResult waited;
+  int tries = 0;
+  do waited = xrWaitSwapchainImage(g_xr.room_swapchain, &wi);
+  while (waited == XR_TIMEOUT_EXPIRED && ++tries < 20);
+  if (waited != XR_SUCCESS) {
+    check(waited, "xrWaitSwapchainImage (room)");
+    return false;
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, g_room.fbo);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g_xr.room_images[index].image, 0);
+  glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, g_room.depth);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_CULL_FACE);
+  glDepthMask(GL_TRUE);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glViewport(0, 0, 2 * kRoomSize, kRoomSize);
+  glClearColor(0.05f, 0.05f, 0.05f, 1.0f);
+  glClearDepthf(1.0f);
+  glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+  glEnable(GL_DEPTH_TEST);
+  glDepthFunc(GL_LEQUAL);
+  glUseProgram(g_room.program);
+  glUniform1i(g_room.u_tex, 0);
+  glBindVertexArray(g_room.vao);
+  glBindBuffer(GL_ARRAY_BUFFER, g_room.vbo);
+  // all of it in one buffer: tiles, frames, then each poster
+  std::vector<RoomVertex> all = tiles;
+  all.insert(all.end(), frames.begin(), frames.end());
+  for (const auto& p : posters) all.insert(all.end(), p.second.begin(), p.second.end());
+  glBufferData(GL_ARRAY_BUFFER, static_cast<GLsizeiptr>(all.size() * sizeof(RoomVertex)), all.data(), GL_STREAM_DRAW);
+  glActiveTexture(GL_TEXTURE0);
+  for (int e = 0; e < 2; ++e) {
+    glViewport(static_cast<GLint>(e * kRoomSize), 0, kRoomSize, kRoomSize);
+    float vp[16];
+    eye_view_proj(g_room.views[e].pose, g_room.views[e].fov, vp);
+    glUniformMatrix4fv(g_room.u_vp, 1, GL_FALSE, vp);
+    GLint first = 0;
+    glUniform1i(g_room.u_mode, 0);
+    glDrawArrays(GL_TRIANGLES, first, static_cast<GLsizei>(tiles.size()));
+    first += static_cast<GLint>(tiles.size());
+    glUniform1i(g_room.u_mode, 2);
+    glDrawArrays(GL_TRIANGLES, first, static_cast<GLsizei>(frames.size()));
+    first += static_cast<GLint>(frames.size());
+    glUniform1i(g_room.u_mode, 1);
+    for (const auto& p : posters) {
+      glBindTexture(GL_TEXTURE_2D, g_room.posters[p.first].tex);
+      glDrawArrays(GL_TRIANGLES, first, static_cast<GLsizei>(p.second.size()));
+      first += static_cast<GLint>(p.second.size());
+    }
+  }
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glBindVertexArray(0);
+  glBindBuffer(GL_ARRAY_BUFFER, 0);
+  glUseProgram(0);
+  glDisable(GL_DEPTH_TEST);
+  const GLenum discard = GL_DEPTH_ATTACHMENT;
+  glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  glFlush();
+  XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+  return check(xrReleaseSwapchainImage(g_xr.room_swapchain, &ri), "xrReleaseSwapchainImage (room)");
 }
 
 bool create_egl() {
@@ -401,8 +1067,25 @@ bool create_egl() {
                             EGL_RENDERABLE_TYPE, 0x0040 /* EGL_OPENGL_ES3_BIT */, EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_NONE};
   EGLint n = 0;
   if (!eglChooseConfig(g_xr.display, attribs, &g_xr.egl_config, 1, &n) || n < 1) return false;
-  const EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
-  g_xr.context = eglCreateContext(g_xr.display, g_xr.egl_config, EGL_NO_CONTEXT, ctx);
+  // The headset's frames before the game's: a slow game picture (a high
+  // internal resolution) held the GPU while the reprojection waited, and the
+  // headset lost frames (the view shook). A high priority lets this context's
+  // work go first (EGL_IMG_context_priority); the normal one if refused.
+  const char* egl_exts = eglQueryString(g_xr.display, EGL_EXTENSIONS);
+  if (egl_exts && std::strstr(egl_exts, "EGL_IMG_context_priority")) {
+    const EGLint high[] = {EGL_CONTEXT_CLIENT_VERSION, 3, 0x3100 /* EGL_CONTEXT_PRIORITY_LEVEL_IMG */,
+                           0x3101 /* EGL_CONTEXT_PRIORITY_HIGH_IMG */, EGL_NONE};
+    g_xr.context = eglCreateContext(g_xr.display, g_xr.egl_config, EGL_NO_CONTEXT, high);
+    if (g_xr.context != EGL_NO_CONTEXT) {
+      EGLint got = 0;
+      eglQueryContext(g_xr.display, g_xr.context, 0x3100, &got);
+      XRLOG("GPU priority: %s", got == 0x3101 ? "high" : "normal (high refused)");
+    }
+  }
+  if (g_xr.context == EGL_NO_CONTEXT) {
+    const EGLint ctx[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    g_xr.context = eglCreateContext(g_xr.display, g_xr.egl_config, EGL_NO_CONTEXT, ctx);
+  }
   if (g_xr.context == EGL_NO_CONTEXT) return false;
   const EGLint pb[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
   g_xr.surface = eglCreatePbufferSurface(g_xr.display, g_xr.egl_config, pb);
@@ -484,6 +1167,7 @@ bool create_session() {
   rs.referenceSpaceType = XR_REFERENCE_SPACE_TYPE_LOCAL;
   rs.poseInReferenceSpace.orientation.w = 1.0f;
   if (!check(xrCreateReferenceSpace(g_xr.session, &rs, &g_xr.local), "xrCreateReferenceSpace")) return false;
+  create_passthrough();
 
   for (Hand& h : g_xr.hands) {
     XrActionSpaceCreateInfo as{XR_TYPE_ACTION_SPACE_CREATE_INFO};
@@ -520,6 +1204,20 @@ bool create_session() {
   xrEnumerateSwapchainImages(g_xr.swapchain, count, &count,
                              reinterpret_cast<XrSwapchainImageBaseHeader*>(g_xr.images.data()));
   XRLOG("screen %ux%u per eye (%s), %u images", kWidth, kHeight, format == GL_SRGB8_ALPHA8 ? "sRGB" : "RGBA8", count);
+  // The virtual room's (both eyes side by side).
+  XrSwapchainCreateInfo rc = sc;
+  rc.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;
+  rc.width = 2 * kRoomSize;
+  rc.height = kRoomSize;
+  if (check(xrCreateSwapchain(g_xr.session, &rc, &g_xr.room_swapchain), "xrCreateSwapchain (room)")) {
+    uint32_t n = 0;
+    xrEnumerateSwapchainImages(g_xr.room_swapchain, 0, &n, nullptr);
+    g_xr.room_images.assign(n, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+    xrEnumerateSwapchainImages(g_xr.room_swapchain, n, &n,
+                               reinterpret_cast<XrSwapchainImageBaseHeader*>(g_xr.room_images.data()));
+  } else {
+    g_xr.room_swapchain = XR_NULL_HANDLE;
+  }
   return true;
 }
 
@@ -554,9 +1252,12 @@ void save_view(const OpengpXrView& v) {
   put("camera_distance", v.camera, "%.2f");
   put("screen_width", v.screen_width, "%.2f");
   put("screen_distance", v.screen_distance, "%.2f");
+  put("screen_height", g_xr.config.screen_height, "%.2f");
+  put("screen_x", g_xr.config.screen_x, "%.2f");
   put("refresh", v.refresh, "%.0f");
   put("draw_around", static_cast<float>(v.draw_around), "%.0f");
   put("reprojection", static_cast<float>(v.reprojection), "%.0f");
+  put("backdrop", static_cast<float>(v.backdrop), "%.0f");
   save_xr_values(values);
   XRLOG("view saved: 3D %d, effect %.4f, depth %.2f, world scale %.2f, camera %.2f, screen %.2f m at %.2f m, %.0f Hz",
         v.mode, v.effect, v.depth, v.world_scale, v.camera, v.screen_width, v.screen_distance, v.refresh);
@@ -566,7 +1267,16 @@ void session_started() {
   apply_refresh(view_copy().refresh);
   if (g_xr.perf_level) {
     // The game's CPU work (the recompiled code, the emulated GPU) is the heavy part.
-    g_xr.perf_level(g_xr.session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
+    // In a race the game's thread needs ~21 ms a frame at the sustained
+    // clocks (30 fps); the boost level raises the CPU's, and the headset's
+    // heat (xr.ini cpu_boost = 1; off by default: the player minds the heat).
+    XrResult r = XR_ERROR_FEATURE_UNSUPPORTED;
+    if (g_xr.config.cpu_boost) {
+      r = g_xr.perf_level(g_xr.session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
+      XRLOG("CPU level boost: %s", XR_SUCCEEDED(r) ? "yes" : "refused");
+    }
+    if (!XR_SUCCEEDED(r))
+      g_xr.perf_level(g_xr.session, XR_PERF_SETTINGS_DOMAIN_CPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
     g_xr.perf_level(g_xr.session, XR_PERF_SETTINGS_DOMAIN_GPU_EXT, XR_PERF_SETTINGS_LEVEL_SUSTAINED_HIGH_EXT);
   }
 }
@@ -600,6 +1310,12 @@ void poll_events() {
       }
       case XR_TYPE_EVENT_DATA_INSTANCE_LOSS_PENDING:
         g_xr.exiting = true;
+        break;
+      case XR_TYPE_EVENT_DATA_SPACE_QUERY_RESULTS_AVAILABLE_FB:
+        room_results(reinterpret_cast<XrEventDataSpaceQueryResultsAvailableFB*>(&e)->requestId);
+        break;
+      case XR_TYPE_EVENT_DATA_SPACE_QUERY_COMPLETE_FB:
+        room_query_complete(reinterpret_cast<XrEventDataSpaceQueryCompleteFB*>(&e)->result);
         break;
       default: break;
     }
@@ -719,11 +1435,63 @@ void update_pad(XrTime time) {
 
   const XrVector2f left = get_stick(0), right = get_stick(1);
   float steer = left.x;
-  // Both grips held: the hands hold a wheel. The line from the left hand to
-  // the right one tilting down to the right turns right.
+  const bool both_grips = get_float(g_xr.squeeze, 0) > 0.6f && get_float(g_xr.squeeze, 1) > 0.6f &&
+                          g_xr.hands[0].grip_valid && g_xr.hands[1].grip_valid;
+  // Both grips off the track (the game's menus, not OpenGP's): the hands hold
+  // the screen. Moving them moves it (further away, faster), hands apart or
+  // together make it bigger or smaller; saved when let go.
+  static bool grabbing = false;
+  static XrVector3f grab_mid{};
+  static float grab_hands = 0.0f, grab_width = 0.0f, grab_gain = 1.0f;
+  static XrVector3f grab_centre{};
+  // On the track both grips are the wheel: there the hands take the screen
+  // with both triggers pulled as well (held while the grips are), not in the
+  // immersive mode (no screen); the game gets neither pedal meanwhile.
+  const bool both_triggers = get_float(g_xr.trigger, 0) > 0.6f && get_float(g_xr.trigger, 1) > 0.6f;
+  const bool on_track = g_on_track.load();
+  const bool grab = both_grips && !g_menu_open.load() &&
+                    (!on_track || ((grabbing || both_triggers) && shown_mode(view_copy()) != 2));
+  if (grab) {
+    const XrVector3f l = g_xr.hands[0].grip.position, r = g_xr.hands[1].grip.position;
+    const XrVector3f mid{(l.x + r.x) * 0.5f, (l.y + r.y) * 0.5f, (l.z + r.z) * 0.5f};
+    const float hands = std::sqrt((r.x - l.x) * (r.x - l.x) + (r.y - l.y) * (r.y - l.y) + (r.z - l.z) * (r.z - l.z));
+    std::lock_guard lock(g_view_mutex);
+    const float k = screen_scale(g_view);
+    if (!grabbing) {
+      grabbing = true;
+      grab_mid = mid;
+      grab_hands = std::max(hands, 0.05f);
+      grab_width = g_view.screen_width;
+      grab_centre = {g_xr.config.screen_x * k, g_xr.config.screen_height * k, -g_view.screen_distance * k};
+      grab_gain = std::clamp(g_view.screen_distance * k / 0.6f, 1.0f, 4.0f);
+      XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+      hi.action = g_xr.haptic;
+      XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
+      v.amplitude = 0.5f;
+      v.duration = 40'000'000;
+      v.frequency = XR_FREQUENCY_UNSPECIFIED;
+      for (const Hand& h : g_xr.hands) {
+        hi.subactionPath = h.path;
+        xrApplyHapticFeedback(g_xr.session, &hi, reinterpret_cast<XrHapticBaseHeader*>(&v));
+      }
+      XRLOG("screen grabbed");
+    }
+    const float g = grab_gain;
+    g_view.screen_width = std::clamp(grab_width * hands / grab_hands, 0.5f, 30.0f);
+    g_view.screen_distance = std::clamp(-(grab_centre.z + (mid.z - grab_mid.z) * g) / k, 0.5f, 50.0f);
+    g_xr.config.screen_height = std::clamp((grab_centre.y + (mid.y - grab_mid.y) * g) / k, -5.0f, 5.0f);
+    g_xr.config.screen_x = std::clamp((grab_centre.x + (mid.x - grab_mid.x) * g) / k, -10.0f, 10.0f);
+    view_changed_locked();
+  } else if (grabbing) {
+    grabbing = false;
+    const OpengpXrView v = view_copy();
+    XRLOG("screen let go: %.2f m wide at %.2f m, %.2f m up, %.2f m right", v.screen_width, v.screen_distance,
+          g_xr.config.screen_height, g_xr.config.screen_x);
+  }
+  // Both grips held (on the track): the hands hold a wheel. The line from the
+  // left hand to the right one tilting down to the right turns right.
   static bool wheel_logged = false;
-  if (get_float(g_xr.squeeze, 0) > 0.6f && get_float(g_xr.squeeze, 1) > 0.6f && g_xr.hands[0].grip_valid &&
-      g_xr.hands[1].grip_valid) {
+  if (both_grips && !grab) {
     const XrVector3f l = g_xr.hands[0].grip.position, r = g_xr.hands[1].grip.position;
     const float dx = r.x - l.x, dz = r.z - l.z, dy = r.y - l.y;
     const float across = std::sqrt(dx * dx + dz * dz);
@@ -744,8 +1512,8 @@ void update_pad(XrTime time) {
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX, axis(grip_stick ? 0.0f : right.x));
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTY, axis(grip_stick ? 0.0f : -right.y));
   // Triggers: 0..32767.
-  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, trigger_axis(get_float(g_xr.trigger, 0)));
-  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger_axis(get_float(g_xr.trigger, 1)));
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, trigger_axis(grab ? 0.0f : get_float(g_xr.trigger, 0)));
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, trigger_axis(grab ? 0.0f : get_float(g_xr.trigger, 1)));
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_SOUTH, get_bool(g_xr.a, -1));
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_EAST, get_bool(g_xr.b, -1));
   SDL_SetJoystickVirtualButton(g_pad, SDL_GAMEPAD_BUTTON_BACK, get_bool(g_xr.x, -1));
@@ -863,6 +1631,7 @@ void upload_picture() {
     }
     g_ready_new = false;
   }
+  poster_capture(g_upload, (g_upload_stereo ? 2u : 1u) + (g_upload_menu ? 1u : 0u), g_upload_menu);
   // The reprojection: a window or immersive picture with its eyes' depth
   // goes to the module (drawn again at every headset frame, below), not to
   // the swapchain.
@@ -871,7 +1640,7 @@ void upload_picture() {
     EyePair pair;
     {
       std::lock_guard lock(g_eyes_mutex);
-      pair = g_eye_ring[g_upload_tag % 16];
+      pair = g_eye_ring[g_upload_tag % kEyeRing];
     }
     if (pair.tag == g_upload_tag) {
       reproj::Eye drawn[2];
@@ -918,7 +1687,7 @@ void upload_picture() {
     // Its eyes, taken now: the ring moves on while the picture stays.
     if (g_upload_tag) {
       std::lock_guard lock(g_eyes_mutex);
-      const EyePair& pair = g_eye_ring[g_upload_tag % 16];
+      const EyePair& pair = g_eye_ring[g_upload_tag % kEyeRing];
       g_shown_eyes = pair;
       if (pair.tag != g_upload_tag) g_xr.shown_tag = 0;
     }
@@ -956,27 +1725,32 @@ void locate_eyes(XrTime time) {
   if (!XR_SUCCEEDED(xrLocateViews(g_xr.session, &li, &vs, 2, &n, views)) || n != 2 ||
       !(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
     return;
+  // the virtual room: drawn for the eyes as they are
+  g_room.views[0] = views[0];
+  g_room.views[1] = views[1];
+  g_room.views_ok = true;
   // The 3D window (mode 1): the game seen through the giant screen's
   // rectangle as through a window, each eye from where it is (an off-axis
   // frustum through the rectangle, the picture's plane the window's). The
   // layer's views keep the window's orientation, so the rectangle is each
   // eye picture's whole and the game's 2D lies on it unchanged.
   const OpengpXrView view = view_copy();
-  const bool window = view.mode == 1;
-  float cy = 0.0f, cz = 0.0f, hw = 0.0f, hh = 0.0f;
+  const bool window = shown_mode(view) == 1;
+  float cx = 0.0f, cy = 0.0f, cz = 0.0f, hw = 0.0f, hh = 0.0f;
   if (window) {
     const float k = screen_scale(view);
+    cx = g_xr.config.screen_x * k;
     cy = g_xr.config.screen_height * k;
     cz = -view.screen_distance * k;
     hw = 0.5f * view.screen_width * k;
-    hh = hw * kHeight / kWidth;
+    hh = hw / g_picture_aspect.load();
   }
   EyePair pair;
   OpengpXrEyes eyes{};
   if (window) {
     for (int e = 0; e < 2; ++e) {
       const XrVector3f p = views[e].pose.position;
-      const float ex = p.x, ey = p.y - cy, ez = p.z - cz;
+      const float ex = p.x - cx, ey = p.y - cy, ez = p.z - cz;
       if (ez < 0.05f) return;  // at or behind the window's plane
       pair.pose[e].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
       pair.pose[e].position = p;
@@ -1013,7 +1787,7 @@ void locate_eyes(XrTime time) {
     pair.fov[e] = fov;
     eye_view_proj(views[e].pose, fov, eyes.view_proj[e]);
   }
-  g_eye_ring[pair.tag % 16] = pair;
+  g_eye_ring[pair.tag % kEyeRing] = pair;
   g_eyes_latest = eyes;
   g_now_eyes = pair;
 }
@@ -1066,17 +1840,23 @@ void frame() {
   // One quad for both eyes, or one per eye (the 3D screen: each its half).
   XrCompositionLayerQuad quads[3] = {
       {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
-  const XrCompositionLayerBaseHeader* layers[4];
+  const XrCompositionLayerBaseHeader* layers[6];
   uint32_t layer_count = 0;
+  XrCompositionLayerSettingsFB sharpen{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+  sharpen.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
+                       XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+  const void* const settings = g_xr.has_layer_settings ? &sharpen : nullptr;
   // The immersive mode: the picture with the eyes it was drawn for.
   XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   XrCompositionLayerProjectionView pviews[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
                                                 {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
   bool immersive = false;
+  bool window_eyes = false;  // the projection is the 3D window's (only the window's rectangle)
   if (g_xr.shown_tag) {
     const EyePair& pair = reprojected ? g_now_eyes : g_shown_eyes;
     if (reprojected || pair.tag == g_xr.shown_tag) {
       immersive = true;
+      window_eyes = pair.plane[0] != 0.0f;
       for (int e = 0; e < 2; ++e) {
         pviews[e].pose = pair.pose[e];
         pviews[e].fov = pair.fov[e];
@@ -1084,10 +1864,39 @@ void frame() {
         pviews[e].subImage.imageRect = {{static_cast<int32_t>(e * kWidth), 0},
                                         {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
       }
+      projection.next = settings;
       projection.space = g_xr.local;
       projection.viewCount = 2;
       projection.views = pviews;
     }
+  }
+  // Not the immersive mode (the screen, the 3D window, the menus): the room
+  // around the screen, or a track (dark until one is painted), or dark;
+  // beneath everything.
+  const bool around = fs.shouldRender && (!immersive || window_eyes);
+  XrCompositionLayerPassthroughFB room{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
+  XrCompositionLayerProjection virtual_room{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
+  XrCompositionLayerProjectionView room_views[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
+                                                    {XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
+  if (view.backdrop == 1) {
+    room_query();
+    if (g_room.query_done) room_locate(fs.predictedDisplayTime);
+  }
+  if (set_passthrough(around && view.backdrop == 0)) {
+    room.layerHandle = g_xr.passthrough_layer;
+    layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&room);
+  } else if (around && view.backdrop == 1 && room_render()) {
+    for (int e = 0; e < 2; ++e) {
+      room_views[e].pose = g_room.views[e].pose;
+      room_views[e].fov = g_room.views[e].fov;
+      room_views[e].subImage.swapchain = g_xr.room_swapchain;
+      room_views[e].subImage.imageRect = {{static_cast<int32_t>(e * kRoomSize), 0},
+                                          {static_cast<int32_t>(kRoomSize), static_cast<int32_t>(kRoomSize)}};
+    }
+    virtual_room.space = g_xr.local;
+    virtual_room.viewCount = 2;
+    virtual_room.views = room_views;
+    layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&virtual_room);
   }
   if (fs.shouldRender && g_xr.image_released && immersive) {
     layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection);
@@ -1096,6 +1905,7 @@ void frame() {
     const int count = g_xr.shown_stereo ? 2 : 1;
     for (int e = 0; e < (immersive ? 0 : count); ++e) {
       XrCompositionLayerQuad& quad = quads[e];
+      quad.next = settings;
       quad.space = g_xr.local;
       quad.eyeVisibility = count == 1 ? XR_EYE_VISIBILITY_BOTH : e == 0 ? XR_EYE_VISIBILITY_LEFT : XR_EYE_VISIBILITY_RIGHT;
       quad.subImage.swapchain = g_xr.swapchain;
@@ -1103,14 +1913,15 @@ void frame() {
                                  {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
       quad.pose.orientation.w = 1.0f;
       const float k = screen_scale(view);
-      quad.pose.position = {0.0f, g_xr.config.screen_height * k, -view.screen_distance * k};
-      quad.size = {view.screen_width * k, view.screen_width * k * kHeight / kWidth};
+      quad.pose.position = {g_xr.config.screen_x * k, g_xr.config.screen_height * k, -view.screen_distance * k};
+      quad.size = {view.screen_width * k, view.screen_width * k / g_picture_aspect.load()};
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
     // The menu: its own panel, the same for both eyes, a little in front of
     // the screen, blended (premultiplied).
     if (g_xr.shown_menu) {
       XrCompositionLayerQuad& quad = quads[2];
+      quad.next = settings;
       quad.space = g_xr.local;
       quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
       quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
@@ -1119,7 +1930,7 @@ void frame() {
                                  {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
       quad.pose.orientation.w = 1.0f;
       const float k = std::max(screen_scale(view), 0.6f) * 0.97f;  // in front, the same angle
-      quad.pose.position = {0.0f, g_xr.config.screen_height * k, -view.screen_distance * k};
+      quad.pose.position = {g_xr.config.screen_x * k, g_xr.config.screen_height * k, -view.screen_distance * k};
       quad.size = {view.screen_width * k, view.screen_width * k * kHeight / kWidth};
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
@@ -1149,6 +1960,7 @@ void run() {
     }
     frame();
     ++frames;
+    g_headset_frames.fetch_add(1);
     const auto now = std::chrono::steady_clock::now();
     if (now - last_log >= std::chrono::seconds(10)) {
       const double s = std::chrono::duration<double>(now - last_log).count();
@@ -1208,6 +2020,7 @@ extern "C" bool opengp_xr_start(void) {
     g_view.draw_around = c.draw_around;
     g_view.debug_depth = c.debug_depth;
     g_view.reprojection = c.reprojection;
+    g_view.backdrop = c.backdrop;
   }
   g_write.assign(bytes, 0);
   g_ready.assign(bytes, 0);
@@ -1248,6 +2061,7 @@ extern "C" void opengp_xr_set_view(const OpengpXrView* v) {
   n.camera = std::clamp(n.camera, 1.0f, 3.0f);
   n.draw_around = std::clamp(n.draw_around, 0, 2);
   n.reprojection = n.reprojection ? 1 : 0;
+  n.backdrop = std::clamp(n.backdrop, 0, 2);
   n.screen_width = std::clamp(n.screen_width, 0.5f, 30.0f);
   n.screen_distance = std::clamp(n.screen_distance, 0.5f, 50.0f);
   n.popout = g_view.popout;
@@ -1268,6 +2082,23 @@ extern "C" void opengp_xr_save_value(const char* key, const char* value) {
 
 // The launcher, every loop: OpenGP's menu is open.
 extern "C" void opengp_xr_set_menu(bool open) { g_menu_open = open; }
+
+// The launcher, every loop: the race is on screen (GameStatus::on_track).
+extern "C" void opengp_xr_set_on_track(bool on) { g_on_track = on; }
+
+// The launcher, now and then: the game's scene (GameStatus::scene; the
+// virtual room's posters are taken from the screens it settles on).
+extern "C" void opengp_xr_set_scene(int scene) {
+  if (g_scene.exchange(scene) != scene) g_scene_since = now_ms();
+}
+
+// The launcher, every loop: the game's picture's shape (width / height).
+extern "C" void opengp_xr_set_aspect(float aspect) { g_picture_aspect = std::clamp(aspect, 1.0f, 4.0f); }
+
+// The launcher's dynamic resolution: the headset frames shown so far, and
+// the refresh rate they should come at.
+extern "C" unsigned opengp_xr_headset_frames(void) { return g_headset_frames.load(); }
+extern "C" float opengp_xr_refresh(void) { return view_copy().refresh; }
 
 // The launcher, before the renderer starts (runtime/app/launcher.cpp).
 extern "C" bool opengp_xr_active(unsigned* width, unsigned* height) {

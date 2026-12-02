@@ -11,6 +11,10 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__ANDROID__) || defined(__linux__)
+#include <sys/resource.h>
+#include <unistd.h>
+#endif
 
 #include "gx/frontend.h"
 #include "os/activity.h"
@@ -135,14 +139,15 @@ std::unique_ptr<gx::Frame> FrameQueue::pop(int timeout_ms) {
 Renderer::Renderer() = default;
 
 Renderer::~Renderer() {
-  if (spec_thread_.joinable()) {
+  if (!spec_threads_.empty()) {
     {
       std::lock_guard lock(spec_mutex_);
       spec_stop_ = true;
     }
     spec_cv_.notify_all();
-    spec_thread_.join();
+    for (std::thread& t : spec_threads_) t.join();
   }
+  if (spec_cache_) std::fclose(spec_cache_);
   if (!device_) return;
   SDL_WaitForGPUIdle(device_);
   spec_collect();
@@ -216,7 +221,7 @@ SDL_GPUShader* Renderer::shader(const ShaderCode& code, bool fragment, u32 sampl
   return SDL_CreateGPUShader(device_, &info);
 }
 
-bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
+bool Renderer::init(SDL_Window* window, float scale, std::string* error) {
   const char* debug_env = std::getenv("OPENGP_GPU_DEBUG");
   const bool debug = debug_env && *debug_env && *debug_env != '0';
   // Vulkan (SPIR-V), or Metal (MSL) on macOS: SDL picks the first backend
@@ -351,7 +356,19 @@ bool Renderer::init(SDL_Window* window, u32 scale, std::string* error) {
   return true;
 }
 
-void Renderer::set_scale(u32 scale) { requested_scale_ = std::clamp(scale, 1u, kMaxScale); }
+void Renderer::set_scale(float scale) { requested_scale_ = std::clamp(scale, 1.0f, static_cast<float>(kMaxScale)); }
+
+namespace {
+
+// A rectangle of the game's pixels at the internal resolution: its edges
+// rounded (a fractional scale), so rectangles side by side still meet.
+SDL_Rect scaled_rect(float scale, int x, int y, int w, int h) {
+  const int x0 = static_cast<int>(std::lround(x * scale)), y0 = static_cast<int>(std::lround(y * scale));
+  const int x1 = static_cast<int>(std::lround((x + w) * scale)), y1 = static_cast<int>(std::lround((y + h) * scale));
+  return {x0, y0, x1 - x0, y1 - y0};
+}
+
+}  // namespace
 
 void Renderer::set_vsync(bool vsync) {
   if (!window_) return;
@@ -373,7 +390,7 @@ u32 Renderer::window_format() const {
 bool Renderer::resize_efb(u32 width) {
   // The EFB is (re)created at the internal resolution and the frame's width;
   // its contents are lost (the next frame draws them again).
-  const u32 scale = requested_scale_;
+  const float scale = requested_scale_;
   if (efb_color_ && efb_depth_ && width == efb_logical_width_ && scale == scale_) return true;
   end_pass();
   if (efb_color_) SDL_ReleaseGPUTexture(device_, efb_color_);
@@ -383,8 +400,8 @@ bool Renderer::resize_efb(u32 width) {
   eyez_initialised_ = false;
   scale_ = scale;
   efb_logical_width_ = width;
-  efb_width_ = width * scale_;
-  efb_height_ = gx::kEfbHeight * scale_;
+  efb_width_ = static_cast<u32>(std::lround(width * scale_));
+  efb_height_ = static_cast<u32>(std::lround(gx::kEfbHeight * scale_));
   SDL_GPUTextureCreateInfo t{};
   t.type = SDL_GPU_TEXTURETYPE_2D;
   t.format = kColorFormat;
@@ -459,7 +476,9 @@ SDL_GPUGraphicsPipeline* Renderer::specialised(gx::PipelineKey key, const gx::Pi
   const u32 genmode = u.misc[0];
   const u32 stages = field(genmode, 10, 4);  // stages - 1
   uid.v[0] = 1;
-  uid.v[1] = genmode;
+  // Only what the shader reads (texture coordinates, stages): the cull mode
+  // (bits 14-15) changed with the models' facing and made a copy of each.
+  uid.v[1] = genmode & (0xFu | (0xFu << 10));
   for (u32 i = 0; i < 16; ++i) {
     if (i <= stages) {
       uid.v[2 + i] = u.stages[i][0];
@@ -468,33 +487,129 @@ SDL_GPUGraphicsPipeline* Renderer::specialised(gx::PipelineKey key, const gx::Pi
     }
   }
   for (u32 i = 0; i < 4; ++i) uid.v[50 + i] = u.stages[i][3];
+  // Each order holds two stages (the odd one in bits 12-23 of TREF, 14-23 of
+  // KSEL): a stage past the last is left over from other draws and only made
+  // more copies. The swap tables (KSEL bits 0-3) are for any stage.
   for (u32 i = 0; i < 8; ++i) {
-    if (i <= (stages >> 1)) uid.v[54 + i] = u.orders[i][0];
-    uid.v[62 + i] = u.orders[i][1];
+    const bool even = 2 * i <= stages, odd = 2 * i + 1 <= stages;
+    u32 tref = u.orders[i][0], ksel = u.orders[i][1];
+    if (!odd) tref &= 0xFFFu, ksel &= 0x3FFFu;
+    if (!even) tref = 0, ksel &= 0xFu;
+    uid.v[54 + i] = tref;
+    uid.v[62 + i] = ksel;
   }
-  uid.v[70] = u.misc[1];
+  // Alpha test: only the comparisons and their logic (bits 16-23); the two
+  // references are uniforms (alpha_ref), and a fade animates them every
+  // frame: in the key they made a new pipeline per value, drawn with the
+  // ubershader while it compiled. Bit 24 keeps a live test non-zero.
+  uid.v[70] = u.misc[1] ? (u.misc[1] & 0x00FF0000u) | (1u << 24) : 0;
   uid.v[71] = u.misc[2] & (0xFu << 20);  // fog: function and projection
   uid.v[72] = u.misc[3] & (1u << 10);    // fog range adjustment
-  uid.v[73] = u.misc2[0];
+  uid.v[73] = u.misc2[0] & (1u << 8);    // destination alpha on; its value is the uniform (misc2.x)
   uid.v[74] = u.misc2[3];
   uid.key = key.bits;
 
-  auto& list = spec_pipelines_[uid_hash(uid)];
-  for (SpecEntry& e : list)
-    if (e.uid == uid) return e.pending ? nullptr : e.pipeline;
+  const u64 hash = uid_hash(uid);
+  if (auto it = spec_pipelines_.find(hash); it != spec_pipelines_.end())
+    for (SpecEntry& e : it->second)
+      if (e.uid == uid) return e.pending ? nullptr : e.pipeline;
+  // Diagnosis: what sets a new one apart from the nearest known (the fields
+  // that differ), for the first ones after the first hundred: a field that
+  // keeps changing is a value the game animates, which belongs in a uniform.
+  static unsigned spec_new = 0;
+  if (++spec_new > 100 && spec_new <= 160) {
+    const TevUid* nearest = nullptr;
+    unsigned best = ~0u;
+    for (const auto& [h, l] : spec_pipelines_)
+      for (const SpecEntry& e : l) {
+        unsigned diff = e.uid.key != uid.key ? 1u : 0u;
+        for (u32 i = 0; i < kSpecCount; ++i) diff += e.uid.v[i] != uid.v[i];
+        if (diff < best) best = diff, nearest = &e.uid;
+      }
+    if (nearest) {
+      char line[512];
+      int n = std::snprintf(line, sizeof(line), "[video] new specialised #%u, %u field(s) from the nearest:", spec_new, best);
+      if (nearest->key != uid.key && n < 480)
+        n += std::snprintf(line + n, sizeof(line) - n, " key %08X->%08X", nearest->key, uid.key);
+      for (u32 i = 0; i < kSpecCount && n < 480; ++i)
+        if (nearest->v[i] != uid.v[i])
+          n += std::snprintf(line + n, sizeof(line) - n, " v%u %08X->%08X", i, nearest->v[i], uid.v[i]);
+      std::fprintf(stderr, "%s\n", line);
+    }
+  }
   SpecEntry entry;
   entry.uid = uid;
-  list.push_back(entry);
-  {
-    std::lock_guard lock(spec_mutex_);
-    spec_queue_.push_back(uid);
-    if (!spec_thread_.joinable()) spec_thread_ = std::thread([this] { spec_worker(); });
+  spec_pipelines_[hash].push_back(entry);
+  spec_enqueue(uid, true);
+  if (spec_cache_ && spec_cache_count_ < kSpecCacheMax) {
+    std::fwrite(&uid, sizeof(uid), 1, spec_cache_);
+    std::fflush(spec_cache_);
+    ++spec_cache_count_;
   }
-  spec_cv_.notify_one();
   return nullptr;
 }
 
+// To the compiling threads: one a draw waits for first (`now`), before those
+// from the file.
+void Renderer::spec_enqueue(const TevUid& uid, bool now) {
+  {
+    std::lock_guard lock(spec_mutex_);
+    if (now) spec_queue_.push_front(uid);
+    else spec_queue_.push_back(uid);
+    while (spec_threads_.size() < kSpecThreads) spec_threads_.emplace_back([this] { spec_worker(); });
+  }
+  spec_cv_.notify_one();
+}
+
+// The first frame: the file's shaders to compile, then the file open to add
+// the new ones. A file of another version (or none) is started anew.
+void Renderer::spec_cache_load() {
+  spec_cache_loaded_ = true;
+  if (spec_cache_path_.empty()) return;
+  struct Header {
+    char magic[4];
+    u32 version, spec_count, uid_size;
+  };
+  const Header expected{{'O', 'G', 'P', 'S'}, kSpecCacheVersion, static_cast<u32>(kSpecCount), sizeof(TevUid)};
+  bool valid = false;
+  u32 loaded = 0;
+  if (std::FILE* in = std::fopen(spec_cache_path_.c_str(), "rb")) {
+    Header h{};
+    valid = std::fread(&h, sizeof(h), 1, in) == 1 && std::memcmp(&h, &expected, sizeof(h)) == 0;
+    TevUid uid;
+    while (valid && loaded < kSpecCacheMax && std::fread(&uid, sizeof(uid), 1, in) == 1) {
+      ++loaded;
+      auto& list = spec_pipelines_[uid_hash(uid)];
+      bool known = false;
+      for (const SpecEntry& e : list) known = known || e.uid == uid;
+      if (known) continue;
+      SpecEntry entry;
+      entry.uid = uid;
+      list.push_back(entry);
+      spec_enqueue(uid, false);
+    }
+    std::fclose(in);
+  }
+  spec_cache_ = std::fopen(spec_cache_path_.c_str(), valid ? "ab" : "wb");
+  if (spec_cache_ && !valid) std::fwrite(&expected, sizeof(expected), 1, spec_cache_);
+  spec_cache_count_ = loaded;
+  std::fprintf(stderr, "[video] specialised shaders: %u from %s, compiling in the background\n", loaded,
+               spec_cache_path_.c_str());
+}
+
+void Renderer::set_specialise_cache(std::string path) {
+  spec_cache_path_ = std::move(path);
+  if (!spec_cache_path_.empty())
+    SDL_SetEnvironmentVariable(SDL_GetEnvironment(), "OPENGP_VULKAN_PIPELINE_CACHE",
+                               (spec_cache_path_ + ".vkpipelines").c_str(), true);
+}
+
 void Renderer::spec_worker() {
+#if defined(__ANDROID__) || defined(__linux__)
+  // Below the game's threads: compiling (the driver's LLVM, seconds of CPU
+  // per pipeline) took the cores the game needed, which ran at half its rate.
+  setpriority(PRIO_PROCESS, static_cast<id_t>(gettid()), 10);
+#endif
   for (;;) {
     TevUid uid;
     {
@@ -633,8 +748,8 @@ SDL_GPUGraphicsPipeline* Renderer::clear_pipeline(bool color, bool alpha, bool d
 SDL_GPUSampler* Renderer::sampler(u32 mode0, u32 mode1, bool native_lod) {
   // Mip levels chosen as at the game's resolution: the internal resolution's
   // finer pixels would choose them log2(scale) levels lower.
-  const u32 lod_scale = native_lod && field(mode0, 5, 2) != 0 ? scale_ : 1;
-  const u64 key = (u64{mode0 & 0x1FFFFF} << 16) | (mode1 & 0xFFFF) | (u64{lod_scale} << 40);
+  const float lod_scale = native_lod && field(mode0, 5, 2) != 0 ? scale_ : 1.0f;
+  const u64 key = (u64{mode0 & 0x1FFFFF} << 16) | (mode1 & 0xFFFF) | (static_cast<u64>(std::lround(lod_scale * 16.0f)) << 40);
   if (auto it = samplers_.find(key); it != samplers_.end()) return it->second;
   auto wrap = [](u32 w) {
     return w == 0 ? SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE
@@ -648,7 +763,7 @@ SDL_GPUSampler* Renderer::sampler(u32 mode0, u32 mode1, bool native_lod) {
   s.mag_filter = field(mode0, 4, 1) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
   s.min_filter = field(mode0, 7, 1) ? SDL_GPU_FILTER_LINEAR : SDL_GPU_FILTER_NEAREST;
   s.mipmap_mode = mip == 2 ? SDL_GPU_SAMPLERMIPMAPMODE_LINEAR : SDL_GPU_SAMPLERMIPMAPMODE_NEAREST;
-  s.mip_lod_bias = static_cast<float>(static_cast<s8>(field(mode0, 9, 8))) / 32.0f + std::log2(static_cast<float>(lod_scale));
+  s.mip_lod_bias = static_cast<float>(static_cast<s8>(field(mode0, 9, 8))) / 32.0f + std::log2(lod_scale);
   if (mip == 0) {
     s.min_lod = s.max_lod = 0.0f;
   } else {
@@ -837,8 +952,8 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
     SDL_BindGPUGraphicsPipeline(pass_, pipeline);
     bound_pipeline_ = pipeline;
   }
-  SDL_Rect scissor{s.scissor[0] * static_cast<int>(scale_), s.scissor[1] * static_cast<int>(scale_),
-                   s.scissor[2] * static_cast<int>(scale_), s.scissor[3] * static_cast<int>(scale_)};
+  SDL_Rect scissor = scaled_rect(scale_, static_cast<int>(s.scissor[0]), static_cast<int>(s.scissor[1]),
+                                 static_cast<int>(s.scissor[2]), static_cast<int>(s.scissor[3]));
   // The immersive mode moves the picture's 3D draws to where the eye sees
   // them: a scissor the game set around an object where its camera saw it
   // would cut it where the player's head turns (the whole EFB instead).
@@ -953,8 +1068,8 @@ void Renderer::clear(const gx::ClearCmd& c) {
   if (!pipeline) return;
   SDL_BindGPUGraphicsPipeline(pass_, pipeline);
   bound_pipeline_ = pipeline;
-  SDL_Rect scissor{static_cast<int>(c.x * scale_), static_cast<int>(c.y * scale_), static_cast<int>(c.width * scale_),
-                   static_cast<int>(c.height * scale_)};
+  SDL_Rect scissor = scaled_rect(scale_, static_cast<int>(c.x), static_cast<int>(c.y), static_cast<int>(c.width),
+                                 static_cast<int>(c.height));
   SDL_SetGPUScissor(pass_, &scissor);
   SDL_GPUCommandBuffer* cmd = cmd_;
   const FullscreenUniforms vs{{0, 0, 1, 1}, {c.z, 0, 0, 0}};
@@ -969,7 +1084,8 @@ void Renderer::clear(const gx::ClearCmd& c) {
 
 void Renderer::copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c) {
   end_pass();
-  const u32 w = c.width * scale_, h = c.height * scale_;
+  const u32 w = std::max(1u, static_cast<u32>(std::lround(c.width * scale_))),
+            h = std::max(1u, static_cast<u32>(std::lround(c.height * scale_)));
   Texture& dst = textures_[c.dest];
   if (!dst.texture || dst.width != w || dst.height != h) {
     if (dst.texture) SDL_ReleaseGPUTexture(device_, dst.texture);
@@ -1038,9 +1154,10 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
   target.store_op = SDL_GPU_STOREOP_STORE;
   SDL_GPURenderPass* pass = SDL_BeginGPURenderPass(cmd, &target, 1, nullptr);
   if (xfb) {
-    // Letterbox to the XFB's aspect ratio (immersive: the eye's whole field).
+    // Letterbox to the XFB's aspect ratio (immersive: the eye's whole field;
+    // the headset: the whole image, its screen has the picture's shape).
     float w = static_cast<float>(sw), h = static_cast<float>(sh);
-    if (!(immersive_frame_ && eye != 0)) {
+    if (!xr_sink_ && !(immersive_frame_ && eye != 0)) {
       if (w > h * aspect) w = h * aspect;
       else h = w / aspect;
     }
@@ -1428,6 +1545,74 @@ void Renderer::abandon(const gx::Frame& f, const char* why) {
                       "Restart OpenGP; lowering the internal resolution may help.");
 }
 
+void Renderer::mark_picture(const gx::Frame& f) {
+  // Which commands draw the picture: going back from the XFB copy, until a
+  // texture copy that clears the EFB after it (what came before drew a
+  // texture: the kart's shadow map, a reflection).
+  to_picture_.assign(f.commands.size(), true);
+  bool picture = true;
+  for (std::size_t i = f.commands.size(); i-- > 0;) {
+    const gx::Command& c = f.commands[i];
+    if (c.type == gx::Command::Type::Copy) {
+      const gx::CopyCmd& copy = f.copies[c.index];
+      if (copy.dest == f.xfb) picture = true;
+      else if (i + 1 < f.commands.size() && f.commands[i + 1].type == gx::Command::Type::Clear) picture = false;
+    }
+    to_picture_[i] = picture;
+  }
+}
+
+void Renderer::skip(const gx::Frame& f) {
+  if (!resize_efb(f.efb_width)) return abandon(f, "could not resize the EFB");
+  SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
+  if (!cmd) return abandon(f, "could not start a frame");
+  if (!upload(cmd, f)) {
+    SDL_CancelGPUCommandBuffer(cmd);
+    return abandon(f, "upload failed");
+  }
+  failed_frames_ = 0;
+  cmd_ = cmd;
+  if (specialise_) {
+    if (!spec_cache_loaded_) spec_cache_load();
+    spec_collect();
+    spec_memo_.assign(f.states.size(), reinterpret_cast<SDL_GPUGraphicsPipeline*>(1));
+  }
+  // Flat, one pass: the textures the next drawn frame may read.
+  immersive_frame_ = false;
+  mrt_ = false;
+  eye_ = 0;
+  mark_picture(f);
+  for (std::size_t i = 0; i < f.commands.size(); ++i) {
+    if (to_picture_[i]) continue;
+    const gx::Command& c = f.commands[i];
+    draw_to_picture_ = false;
+    switch (c.type) {
+      case gx::Command::Type::Draw:
+        begin_efb(cmd);
+        draw(f, f.draws[c.index]);
+        break;
+      case gx::Command::Type::Clear:
+        begin_efb(cmd);
+        clear(f.clears[c.index]);
+        break;
+      case gx::Command::Type::Copy: copy(cmd, f.copies[c.index]); break;
+      case gx::Command::Type::Readback: break;  // (not given such frames)
+    }
+  }
+  draw_to_picture_ = true;
+  end_pass();
+  SDL_SubmitGPUCommandBuffer(cmd);
+  poll_reads(false);
+  for (u32 h : f.releases) {
+    if (auto it = textures_.find(h); it != textures_.end()) {
+      release_texture(it->second);
+      textures_.erase(it);
+    }
+  }
+  ++frames_rendered_;
+  ++frames_skipped_;
+}
+
 void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb) {
   if (!resize_efb(f.efb_width)) return abandon(f, "could not resize the EFB");
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
@@ -1439,6 +1624,7 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   failed_frames_ = 0;
   cmd_ = cmd;
   if (specialise_) {
+    if (!spec_cache_loaded_) spec_cache_load();
     spec_collect();
     spec_memo_.assign(f.states.size(), reinterpret_cast<SDL_GPUGraphicsPipeline*>(1));
   }
@@ -1524,22 +1710,8 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     stereo_plane_ = 0.0f;
   }
   const int passes = stereo ? 2 : 1;
-  // Which commands draw the picture: going back from the XFB copy, until a
-  // texture copy that clears the EFB after it (what came before drew a
-  // texture: the kart's shadow map, a reflection).
-  to_picture_.assign(f.commands.size(), true);
-  if (stereo || camera) {
-    bool picture = true;
-    for (std::size_t i = f.commands.size(); i-- > 0;) {
-      const gx::Command& c = f.commands[i];
-      if (c.type == gx::Command::Type::Copy) {
-        const gx::CopyCmd& copy = f.copies[c.index];
-        if (copy.dest == f.xfb) picture = true;
-        else if (i + 1 < f.commands.size() && f.commands[i + 1].type == gx::Command::Type::Clear) picture = false;
-      }
-      to_picture_[i] = picture;
-    }
-  }
+  if (stereo || camera) mark_picture(f);
+  else to_picture_.assign(f.commands.size(), true);
   auto xfb = textures_.end();
   for (int pass = 0; pass < passes; ++pass) {
     eye_ = stereo ? (pass == 0 ? -1 : 1) : 0;

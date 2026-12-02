@@ -662,6 +662,12 @@ void Menu::page_vr(MenuModel& m) {
   if (w::row_choice({"Modo", "Ventana 3D: la carrera detr\xC3\xA1s de la pantalla como tras una ventana, cada ojo desde donde est\xC3\xA1. Inmersivo: dentro de la carrera, sin pantalla (experimental: sin HUD; puede marear)."}, &mode, kModes)) v.mode = mode;
   take_focus();
 
+  static const std::vector<std::string> kBackdrops = {"Tu habitaci\xC3\xB3n (passthrough)", "Sala virtual", "Oscuro"};
+  int backdrop = std::clamp(v.backdrop, 0, 2);
+  if (w::row_choice({"Fondo", "Lo que se ve alrededor de la pantalla y la ventana. Sala virtual: las paredes, el suelo y el techo de tu habitaci\xC3\xB3n (los datos espaciales del visor) con azulejos blancos, y en las paredes p\xC3\xB3sters de las pantallas del juego (se toman solos al pasar por el t\xC3\xADtulo, los men\xC3\xBAs, la carrera y los resultados). Sin c\xC3\xA1maras: gasta poco."},
+                    &backdrop, kBackdrops))
+    v.backdrop = backdrop;
+
   static const std::vector<std::string> kAround = {"Como el juego", "Amplio (unos 155\xC2\xB0)", "Todo lo de delante (180\xC2\xB0)"};
   int around = std::clamp(v.draw_around, 0, 2);
   if (w::row_choice({"Dibujar alrededor", "Inmersivo: el juego dibuja tambi\xC3\xA9n lo que queda a los lados (m\xC3\xA1s trabajo para la GPU). Detr\xC3\xA1s de la c\xC3\xA1mara no llega."},
@@ -673,12 +679,26 @@ void Menu::page_vr(MenuModel& m) {
                     &reprojection))
     v.reprojection = reprojection ? 1 : 0;
 
-  // The game's internal resolution (the Video page's, the same setting).
-  static const std::vector<std::string> kScales = {"Auto (2\xC3\x97)", "1\xC3\x97", "2\xC3\x97", "3\xC3\x97", "4\xC3\x97"};
-  int resolution = static_cast<int>(std::min<u32>(m.settings->internal_resolution, 4));
-  if (w::row_choice({"Resoluci\xC3\xB3n", "La nitidez del juego: veces 640\xC3\x97" "528. M\xC3\xA1s gasta m\xC3\xA1s GPU (en 3D e inmersivo se dibuja dos veces)."},
-                    &resolution, kScales))
-    m.settings->internal_resolution = static_cast<u32>(resolution);
+  // The headset's internal resolution, in half steps (xr_resolution); until
+  // one is chosen, the Video page's.
+  static const std::vector<std::string> kScales = {"Auto (2\xC3\x97)", "1\xC3\x97",   "1,5\xC3\x97", "2\xC3\x97",
+                                                   "2,5\xC3\x97",      "3\xC3\x97", "4\xC3\x97"};
+  static constexpr float kScaleValues[] = {0.0f, 1.0f, 1.5f, 2.0f, 2.5f, 3.0f, 4.0f};
+  const float current = m.settings->xr_resolution > 0.0f
+                            ? m.settings->xr_resolution
+                            : static_cast<float>(std::min<u32>(m.settings->internal_resolution, 4));
+  int resolution = 0;
+  for (int i = 1; i < 7; ++i)
+    if (std::fabs(kScaleValues[i] - current) < 0.01f) resolution = i;
+  if (w::row_choice({"Resoluci\xC3\xB3n", "La nitidez del juego: veces 640\xC3\x97" "528. M\xC3\xA1s gasta m\xC3\xA1s GPU (en 3D e inmersivo se dibuja dos veces). 2,5\xC3\x97 queda entre 2\xC3\x97 y 3\xC3\x97."},
+                    &resolution, kScales)) {
+    m.settings->xr_resolution = kScaleValues[resolution];
+    if (resolution == 0) m.settings->internal_resolution = 0;
+  }
+  w::row_toggle({"Saltar fotogramas", "Si la GPU no llega a tiempo, no se dibuja ese fotograma y el juego mantiene su velocidad original (en vez de ir a c\xC3\xA1mara lenta). La imagen se mueve a saltos algo mayores; las gafas siguen reproyectando a su frecuencia."},
+                &m.settings->xr_frame_skip);
+  w::row_toggle({"Resoluci\xC3\xB3n din\xC3\xA1mica", "La resoluci\xC3\xB3n elegida es la m\xC3\xA1xima: si la GPU no llega a tiempo baja en cuartos de paso (hasta 1,5\xC3\x97) y vuelve a subir cuando le sobra tiempo."},
+                &m.settings->xr_dynamic_resolution);
 
   w::section("C\xC3\xA1mara y mundo");
   w::row_slider({"Distancia de la c\xC3\xA1mara", "La c\xC3\xA1mara del juego m\xC3\xA1s lejos del kart: el kart m\xC3\xA1s peque\xC3\xB1o y m\xC3\xA1s pista a la vista."},

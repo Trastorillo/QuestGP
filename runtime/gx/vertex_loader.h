@@ -65,6 +65,32 @@ class VertexLoader {
 
   bool has_normal() const { return normal_.type != 0; }
 
+  // The layout load_fast() decodes (GP 2's usual one, see fast_).
+  bool fast() const { return fast_; }
+  // What decode_fast() reads, for the caller to keep in a local variable
+  // (in registers: the build doesn't let compilers assume that stores of
+  // other types leave members alone).
+  struct FastLayout {
+    u32 pos_type, color_type, tex_type;  // tex_type: NOT_PRESENT without texture coordinate 0
+    u32 base[3], stride[3];             // position, colour 0 and texture coordinate 0 arrays
+    const u8* ram;
+    u32 ram_size;
+  };
+  FastLayout fast_layout() const {
+    return {pos_.type,
+            color_[0].type,
+            num_tex_slots_ ? tex_[0].type : u32{NOT_PRESENT},
+            {array_base_[ARRAY_POSITION], array_base_[ARRAY_COLOR0], array_base_[ARRAY_TEX0]},
+            {array_stride_[ARRAY_POSITION], array_stride_[ARRAY_COLOR0], array_stride_[ARRAY_TEX0]},
+            ram_,
+            ram_size_};
+  }
+  // load_fast() into variables of the caller's (so the vertex stays in
+  // registers): the position (left alone if its data is out of memory),
+  // colour 0 packed as Vertex holds it (white if absent), texture coordinate
+  // 0 (0 if absent).
+  GX_INLINE static void decode_fast(const FastLayout& l, const u8* src, float* pos, u32& color, float* st, bool& skip);
+
  private:
   enum : u32 { NOT_PRESENT = 0, DIRECT = 1, INDEX8 = 2, INDEX16 = 3 };
   // Array numbers (CP_ARRAY_BASE + n).
@@ -139,30 +165,50 @@ class VertexLoader {
   mutable u8 default_texmtx_[8] = {};
 };
 
-GX_INLINE void VertexLoader::load_fast(const u8* src, InputVertex& v) const {
-  constexpr std::array<u8, 4> kWhite{0xFF, 0xFF, 0xFF, 0xFF};
-  v.skip = false;
-  if (pos_.type == INDEX8 && *src == 0xFF) v.skip = true;
-  if (pos_.type == INDEX16 && be16(src) == 0xFFFF) v.skip = true;
-  if (const u8* p = fetch(pos_, ARRAY_POSITION, src, 12)) {
-    v.pos[0] = std::bit_cast<float>(be32(p));
-    v.pos[1] = std::bit_cast<float>(be32(p + 4));
-    v.pos[2] = std::bit_cast<float>(be32(p + 8));
+GX_INLINE void VertexLoader::decode_fast(const FastLayout& l, const u8* src, float* pos, u32& color, float* st,
+                                         bool& skip) {
+  // fetch(), for the layout's attributes.
+  auto attr = [&](u32 type, u32 n, u32 bytes) -> const u8* {
+    if (type == DIRECT) {
+      const u8* p = src;
+      src += bytes;
+      return p;
+    }
+    const u32 index = type == INDEX8 ? *src : be16(src);
+    src += type == INDEX8 ? 1 : 2;
+    const u32 addr = (l.base[n] + index * l.stride[n]) & 0x1FFFFFFF;
+    return u64{addr} + bytes <= l.ram_size ? l.ram + addr : nullptr;
+  };
+  skip = false;
+  if (l.pos_type == INDEX8 && *src == 0xFF) skip = true;
+  if (l.pos_type == INDEX16 && be16(src) == 0xFFFF) skip = true;
+  if (const u8* p = attr(l.pos_type, 0, 12)) {  // (the fast layout has a position)
+    pos[0] = std::bit_cast<float>(be32(p));
+    pos[1] = std::bit_cast<float>(be32(p + 4));
+    pos[2] = std::bit_cast<float>(be32(p + 8));
   } else {
-    v.skip = true;
+    skip = true;
   }
-  if (color_[0].type != NOT_PRESENT) {
-    const u8* p = fetch(color_[0], ARRAY_COLOR0, src, 4);
-    v.color[0] = p ? std::array<u8, 4>{p[0], p[1], p[2], p[3]} : kWhite;
-    v.color[1] = kWhite;
+  color = 0xFFFFFFFFu;
+  if (l.color_type != NOT_PRESENT) {
+    if (const u8* p = attr(l.color_type, 1, 4)) color = p[0] | (u32{p[1]} << 8) | (u32{p[2]} << 16) | (u32{p[3]} << 24);
   }
-  if (num_tex_slots_) {
-    v.tex[0][0] = v.tex[0][1] = 0.0f;
-    if (const u8* p = fetch(tex_[0], ARRAY_TEX0, src, 8)) {
-      v.tex[0][0] = std::bit_cast<float>(be32(p));
-      v.tex[0][1] = std::bit_cast<float>(be32(p + 4));
+  st[0] = st[1] = 0.0f;
+  if (l.tex_type != NOT_PRESENT) {
+    if (const u8* p = attr(l.tex_type, 2, 8)) {
+      st[0] = std::bit_cast<float>(be32(p));
+      st[1] = std::bit_cast<float>(be32(p + 4));
     }
   }
+}
+
+GX_INLINE void VertexLoader::load_fast(const u8* src, InputVertex& v) const {
+  // (Absent colours and texture coordinates: begin() set the same defaults.)
+  u32 color;
+  decode_fast(fast_layout(), src, v.pos, color, v.tex[0], v.skip);
+  v.color[0] = {static_cast<u8>(color), static_cast<u8>(color >> 8), static_cast<u8>(color >> 16),
+                static_cast<u8>(color >> 24)};
+  v.color[1] = {0xFF, 0xFF, 0xFF, 0xFF};
 }
 
 GX_INLINE void VertexLoader::load(const u8* src, InputVertex& v) const {

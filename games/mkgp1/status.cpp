@@ -70,7 +70,7 @@ void read(const gekko::u8* base, app::GameStatus* s) {
     case 0x18: case 0x1A:  // the race's introduction, loading
       s->scene = Scene::Racing, chosen = true;
       break;
-    case 0x1B: case 0x1C: s->scene = Scene::Racing, chosen = on_track = true; break;
+    case 0x1B: case 0x1C: s->scene = Scene::Racing, s->on_track = chosen = on_track = true; break;
     case 0x1D: s->scene = Scene::Finished, chosen = on_track = true; break;
     default: s->scene = Scene::Menus; break;
   }

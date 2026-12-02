@@ -34,6 +34,11 @@ struct GameStatus {
   std::string course, course_image;  // the name with " (reverse)" for a reversed layout
   int round = 0;                     // a Grand Prix's round, 1-4; 0 otherwise
 
+  // The race itself is on screen (its countdown, the race, crossing the
+  // line), not its introduction, results or the menus: the headset's
+  // immersive mode is only for this (the menus' 3D is drawn wrong in it).
+  bool on_track = false;
+
   // In a race (0 when not known).
   bool started = false;   // the countdown is over
   bool finished = false;  // the player crossed the finish line; `position` is their place

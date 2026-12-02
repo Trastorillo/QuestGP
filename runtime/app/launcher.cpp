@@ -22,6 +22,11 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#ifdef __ANDROID__
+#include <dirent.h>
+#include <unistd.h>
+#include <cstring>
+#endif
 
 #include "app/hang_watch.h"
 #include "app/paths.h"
@@ -65,6 +70,11 @@ extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsig
                                 unsigned tag);
 
 extern "C" void opengp_xr_set_menu(bool open);
+extern "C" void opengp_xr_set_on_track(bool on);
+extern "C" void opengp_xr_set_aspect(float aspect);
+extern "C" void opengp_xr_set_scene(int scene);
+extern "C" unsigned opengp_xr_headset_frames(void);
+extern "C" float opengp_xr_refresh(void);
 extern "C" void opengp_xr_depth(const unsigned short* depth, unsigned width, unsigned height, unsigned tag);
 #endif
 
@@ -298,6 +308,9 @@ Settings settings_to_save(const Settings& file, const Settings& start, const Set
   OPENGP_KEEP_CHANGE(window_height);
   OPENGP_KEEP_CHANGE(aspect);
   OPENGP_KEEP_CHANGE(internal_resolution);
+  OPENGP_KEEP_CHANGE(xr_resolution);
+  OPENGP_KEEP_CHANGE(xr_frame_skip);
+  OPENGP_KEEP_CHANGE(xr_dynamic_resolution);
   OPENGP_KEEP_CHANGE(vsync);
   OPENGP_KEEP_CHANGE(even_pacing);
   OPENGP_KEEP_CHANGE(volume);
@@ -804,7 +817,10 @@ int run(const Game& game, int argc, char** argv) {
       renderer.set_xr_output(opengp_xr_frame, xr_width, xr_height);
       renderer.set_xr_depth_output(opengp_xr_depth);
       // The Quest's GPU: a shader per GX configuration, not the ubershader.
-      if (!std::getenv("OPENGP_UBERSHADER")) renderer.set_specialise(true);
+      if (!std::getenv("OPENGP_UBERSHADER")) {
+        renderer.set_specialise(true);
+        renderer.set_specialise_cache((user_dir / (std::string("shaders-") + game.id + ".bin")).string());
+      }
     }
 #endif
     if (!renderer.init(xr ? nullptr : window, internal_scale(settings.internal_resolution, 0), &error)) {
@@ -887,6 +903,12 @@ int run(const Game& game, int argc, char** argv) {
     // Applies settings that changed (in the menu, by resizing the window...).
     Settings applied = settings;
     int applied_width = -1, applied_height = -1;
+    // The headset's dynamic resolution: the scale chosen (the most), and the
+    // one drawn at, lowered while the GPU is too late for the game's frames.
+    float xr_scale_max = 1.0f, xr_scale = 1.0f;
+    // ... and no more than the screen or the 3D window shows: the display's
+    // pixels across it (the immersive mode: none, it fills the eyes).
+    float xr_scale_cap = 8.0f;
     auto apply_settings = [&] {
       int pw = 0, ph = 0;
       if (xr) {
@@ -905,7 +927,11 @@ int run(const Game& game, int argc, char** argv) {
       if (settings.card != applied.card) machine.cards().hold(settings.card);
       brake_goes_back = settings.brake_goes_back;
       machine.gpu().frontend().set_widescreen(widescreen_side(settings.aspect, pw, ph));
-      renderer.set_scale(internal_scale(settings.internal_resolution, xr ? std::min(ph, 960) : ph));
+      const float scale = xr && settings.xr_resolution > 0.0f
+                              ? settings.xr_resolution
+                              : static_cast<float>(internal_scale(settings.internal_resolution, xr ? std::min(ph, 960) : ph));
+      xr_scale_max = xr_scale = scale;
+      renderer.set_scale(scale);
       applied = settings;
       applied_width = pw, applied_height = ph;
     };
@@ -1024,10 +1050,60 @@ int run(const Game& game, int argc, char** argv) {
             if (vr_view.refresh != seen.refresh) merged.refresh = vr_view.refresh;
             if (vr_view.draw_around != seen.draw_around) merged.draw_around = vr_view.draw_around;
             if (vr_view.reprojection != seen.reprojection) merged.reprojection = vr_view.reprojection;
+            if (vr_view.backdrop != seen.backdrop) merged.backdrop = vr_view.backdrop;
             opengp_xr_set_view(&merged);
             opengp_xr_get_view(&now);
           }
           vr_view = seen = now;
+          // The immersive mode only while the race is on screen: the menus'
+          // 3D is drawn wrong in it, so they get the 3D window (the layer
+          // makes the same choice, told here). A game that cannot say keeps it.
+          static bool on_track = true;
+          static int scene = 0;
+          static auto next_track = std::chrono::steady_clock::now();
+          if (const auto t = std::chrono::steady_clock::now(); game.status && t >= next_track) {
+            next_track = t + std::chrono::milliseconds(200);
+            GameStatus track_status;
+            game.status(machine.base(), &track_status);
+            on_track = track_status.on_track;
+            scene = static_cast<int>(track_status.scene);
+          }
+          opengp_xr_set_on_track(on_track);
+          // (the virtual room's posters: a picture of each kind of screen)
+          opengp_xr_set_scene(scene);
+          const int mode = now.mode == 2 && !on_track ? 1 : now.mode;
+          // The screen and the 3D window are panoramic: the aspect ratio
+          // setting's ("auto": 16:9; "4:3" the arcade's), the game drawn wider
+          // (gx::Frontend::set_widescreen). Immersive: the eyes' field instead.
+          {
+            const AspectRatio wide = settings.aspect == AspectRatio::Auto ? AspectRatio::Wide16x9 : settings.aspect;
+            const u32 side = mode == 2 ? 0u : widescreen_side(wide, 0, 0);
+            machine.gpu().frontend().set_widescreen(side);
+            opengp_xr_set_aspect((640.0f + 2.0f * static_cast<float>(side)) / 480.0f);
+            // The screen's angle (its width and distance scale together with
+            // the world scale), at about 25 display pixels a degree (Quest 3),
+            // at most the image's width; a tenth more to spare. Looked at once
+            // a second, so that resizing it does not change the scale each frame.
+            static auto next_cap = std::chrono::steady_clock::now();
+            if (const auto t = std::chrono::steady_clock::now(); t >= next_cap) {
+              next_cap = t + std::chrono::seconds(1);
+              float cap = 8.0f;
+              if (mode != 2 && now.screen_distance > 0.0f) {
+                const float degrees = 2.0f * std::atan(now.screen_width / (2.0f * now.screen_distance)) * 57.29578f;
+                const float pixels = std::min(degrees * 25.0f, static_cast<float>(xr_width));
+                cap = std::max(1.0f, std::round(pixels * 1.1f / (640.0f + 2.0f * static_cast<float>(side)) * 4.0f) / 4.0f);
+              }
+              if (cap != xr_scale_cap) {
+                std::fprintf(stderr, "[video] the screen shows at most %gx\n", static_cast<double>(cap));
+                xr_scale_cap = cap;
+              }
+              const float top = std::min(xr_scale_max, xr_scale_cap);
+              if (xr_scale > top || (!settings.xr_dynamic_resolution && xr_scale != top)) {
+                xr_scale = top;
+                renderer.set_scale(top);
+              }
+            }
+          }
           video::Renderer::StereoParams p;
           p.on = now.mode != 0;
           p.strength = now.effect;
@@ -1042,7 +1118,7 @@ int run(const Game& game, int argc, char** argv) {
           OpengpXrEyes eyes{};
           // The 3D window (mode 1): the same path, through the window, the
           // scene's nearest on its plane times the depth.
-          const bool immersive = now.mode != 0 && opengp_xr_eyes(&eyes) && (eyes.window != 0) == (now.mode == 1);
+          const bool immersive = mode != 0 && opengp_xr_eyes(&eyes) && (eyes.window != 0) == (mode == 1);
           const bool window = immersive && eyes.window != 0;
           renderer.set_immersive(immersive, eyes.tag, immersive ? eyes.view_proj : nullptr,
                                  window ? std::max(now.depth, 0.5f) : 1.6f * now.world_scale, window,
@@ -1183,9 +1259,11 @@ int run(const Game& game, int argc, char** argv) {
       const bool shoot = frame->xfb && (shot_requested || o.screenshots.count(number) ||
                                         (o.screenshot_every && number % o.screenshot_every == 0));
       if (use_menu && frame->xfb) {
-        const u32 scale = renderer.scale();
-        model.video_info = std::string(renderer.driver()) + ", " + std::to_string(frame->efb_width * scale) + "x" +
-                           std::to_string(gx::kEfbHeight * scale) + " (" + std::to_string(scale) + "x)";
+        const float scale = renderer.scale();
+        char scale_text[16];
+        std::snprintf(scale_text, sizeof(scale_text), "%g", scale);
+        model.video_info = std::string(renderer.driver()) + ", " + std::to_string(std::lround(frame->efb_width * scale)) +
+                           "x" + std::to_string(std::lround(gx::kEfbHeight * scale)) + " (" + scale_text + "x)";
         menu.update(model);
       }
       video::Image shot;
@@ -1197,8 +1275,17 @@ int run(const Game& game, int argc, char** argv) {
       // retrace has gone by (it is late) is shown at once.
       const bool paced = settings.even_pacing && window && !xr && frame->xfb && vi;
       const auto render_start = std::chrono::steady_clock::now();
-      os::g_main_activity.set("drawing a frame");
-      renderer.render(*frame, shoot ? &shot : nullptr, !paced);
+      // Frame skipping (the headset): the renderer is behind when the game's
+      // next frame is already waiting; this one is then not drawn (the game
+      // goes on at its speed instead of waiting), unless the game reads the
+      // EFB back in it. A few in a row at most, so the picture still moves.
+      static unsigned skipped_in_row = 0;
+      const bool skip = xr && settings.xr_frame_skip && frame->xfb && frame->readbacks.empty() && !shoot && !paced &&
+                        queue.pending() > 0 && skipped_in_row < 3;
+      skipped_in_row = skip ? skipped_in_row + 1 : 0;
+      os::g_main_activity.set(skip ? "skipping a frame" : "drawing a frame");
+      if (skip) renderer.skip(*frame);
+      else renderer.render(*frame, shoot ? &shot : nullptr, !paced);
       const u64 render_ns = elapsed_ns(render_start);
       g_render_ns.fetch_add(render_ns);
       if (paced) {
@@ -1206,6 +1293,70 @@ int run(const Game& game, int argc, char** argv) {
         const u64 due = vi->next_retrace_ns(std::max(frame->finished_ns, shown_ns));
         g_wait_ns.fetch_add(renderer.redraw(due));
         if (due) shown_ns = due;
+      }
+      // Dynamic resolution (the headset): each second, the frames skipped and
+      // the time the drawn ones took. Too late (frames skipped, or drawing
+      // near the game's 16.7 ms), a quarter step down, to 1.5x at least; well
+      // in time for two seconds, a quarter step back up to the chosen scale.
+      // The time a frame takes is the GPU's only once it is behind (the
+      // renderer then waits for it), so a scale just in time looks far from
+      // it: a step up that had to come back down soon waits twice as long the
+      // next time (to a minute), and the second after a change (new targets)
+      // does not count.
+      if (xr && settings.xr_dynamic_resolution && frame->xfb) {
+        static unsigned frames = 0, skipped = 0, in_time = 0, settle = 0, up_wait = 3, since_up = 1000;
+        static u64 drawn_ns = 0;
+        static auto window_end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        ++frames;
+        if (skip) ++skipped;
+        else drawn_ns += render_ns;
+        if (std::chrono::steady_clock::now() >= window_end) {
+          window_end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+          const unsigned drawn = frames - skipped;
+          const double ms = drawn ? drawn_ns / 1e6 / drawn : 0.0;
+          // The headset's own frames: the GPU shared with the game's picture
+          // (a heavy stretch, the colour tunnel) made it lose frames while
+          // the game itself was in time; fewer than 90 % of its refresh
+          // counts as late too.
+#ifdef __ANDROID__
+          static unsigned last_headset = 0;
+          const unsigned headset_now = opengp_xr_headset_frames();
+          const float headset_fps = last_headset ? static_cast<float>(headset_now - last_headset) : 0.0f;
+          last_headset = headset_now;
+          const bool headset_late = headset_fps > 0.0f && headset_fps < 0.9f * opengp_xr_refresh();
+#else
+          const bool headset_late = false;
+          const float headset_fps = 0.0f;
+#endif
+          const float top = std::min(xr_scale_max, xr_scale_cap);
+          const float floor = std::min(1.5f, top);
+          float next = xr_scale;
+          ++since_up;
+          if (since_up > 30) up_wait = 3;  // held for half a minute: quick again
+          if (settle) {
+            --settle;
+          } else if ((skipped * 10 > frames || ms > 15.0 || headset_late) && xr_scale > floor) {
+            next = std::max(floor, xr_scale - 0.25f);
+            if (since_up <= 6) up_wait = std::min(up_wait * 2, 60u);
+            in_time = 0;
+          } else if (skipped == 0 && ms < 10.5 && !headset_late && xr_scale < top) {
+            if (++in_time >= up_wait) next = std::min(top, xr_scale + 0.25f), in_time = 0, since_up = 0;
+          } else {
+            in_time = 0;
+          }
+          if (next != xr_scale) settle = 1;
+          if (next != xr_scale) {
+            std::fprintf(stderr,
+                         "[video] dynamic resolution: %g -> %g (%u of %u frames skipped, %.1f ms, headset %.0f fps; next "
+                         "step up after %u s)\n",
+                         static_cast<double>(xr_scale), static_cast<double>(next), skipped, frames, ms,
+                         static_cast<double>(headset_fps), up_wait);
+            xr_scale = next;
+            renderer.set_scale(next);
+          }
+          frames = skipped = 0;
+          drawn_ns = 0;
+        }
       }
       if (frame->xfb) {
         g_rendered.fetch_add(1);
@@ -1215,12 +1366,90 @@ int run(const Game& game, int argc, char** argv) {
           next_memory_log = std::chrono::steady_clock::now() + std::chrono::seconds(5);
           std::fprintf(stderr,
                        "[memory] textures %u (%.1f MB), pooled %u (%.1f MB), pipelines %u; frame: %zu draws, %zu clears, "
-                       "%zu copies, %zu readbacks, %zu vertices, scale %u, render %.1f ms, specialised %u\n",
+                       "%zu copies, %zu readbacks, %zu vertices, scale %g, render %.1f ms, specialised %u (%u queued), skipped %llu\n",
                        renderer.live_textures(), renderer.live_texture_bytes() / 1048576.0,
                        renderer.pooled_textures(), renderer.pooled_texture_bytes() / 1048576.0,
                        renderer.live_pipelines(), frame->draws.size(), frame->clears.size(), frame->copies.size(),
-                       frame->readbacks.size(), frame->vertices.size(), renderer.scale(), render_ns / 1e6,
-                       renderer.specialised_ready());
+                       frame->readbacks.size(), frame->vertices.size(), static_cast<double>(renderer.scale()), render_ns / 1e6,
+                       renderer.specialised_ready(), renderer.specialised_queued(),
+                       static_cast<unsigned long long>(renderer.frames_skipped()));
+          // Where the time goes: the game's pictures against its retraces
+          // (fewer: the emulated CPU is behind, or the game itself draws at
+          // half rate), and the render thread's share drawing and waiting.
+          static u64 last_frames = 0, last_retraces = 0, last_render = 0, last_wait = 0;
+          static auto last_t = std::chrono::steady_clock::now();
+          const auto t = std::chrono::steady_clock::now();
+          const double s = std::chrono::duration<double>(t - last_t).count();
+          const u64 frames_now = g_rendered.load(), retraces_now = vi ? vi->retrace_count() : 0;
+          const u64 render_now = g_render_ns.load(), wait_now = g_wait_ns.load();
+          if (last_frames && s > 0.5)
+            std::fprintf(stderr, "[pace] game %.1f pictures/s, %.1f retraces/s; render thread: drawing %.0f%%, waiting for the game %.0f%%\n",
+                         (frames_now - last_frames) / s, (retraces_now - last_retraces) / s,
+                         (render_now - last_render) / 1e7 / s, (wait_now - last_wait) / 1e7 / s);
+          // The game thread's graphics work (per second, ms): what of its
+          // time is the GX command processing rather than the game's code.
+          {
+            const gx::Frontend::Stats& st = machine.gpu().frontend().stats();
+            static u64 l_draw = 0, l_state = 0, l_tex = 0, l_xf = 0, l_wait = 0, l_rb = 0;
+            const u64 d = st.draw_ns.load(), sn = st.state_ns.load(), tx = st.texture_ns.load(),
+                      xf = st.transform_ns.load(), w = st.wait_ns.load(), rb = st.readback_ns.load();
+            if (l_draw && s > 0.5)
+              std::fprintf(stderr,
+                           "[guest gx] per second: draws %.0f ms (state %.0f, textures %.0f, vertices %.0f), waiting for "
+                           "the renderer %.0f ms, EFB reads %.0f ms\n",
+                           (d - l_draw) / 1e6 / s, (sn - l_state) / 1e6 / s, (tx - l_tex) / 1e6 / s, (xf - l_xf) / 1e6 / s,
+                           (w - l_wait) / 1e6 / s, (rb - l_rb) / 1e6 / s);
+            l_draw = d, l_state = sn, l_tex = tx, l_xf = xf, l_wait = w, l_rb = rb;
+          }
+          // The busiest threads (CPU time of each over the interval): the
+          // one emulating the game near 100 % means the game is CPU bound.
+          {
+            static std::map<int, unsigned long long> last_cpu;
+            std::map<int, unsigned long long> cpu;
+            std::vector<std::pair<double, std::string>> busy;
+            if (DIR* dir = opendir("/proc/self/task")) {
+              while (dirent* e = readdir(dir)) {
+                const int tid = std::atoi(e->d_name);
+                if (tid <= 0) continue;
+                char path[64];
+                std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", tid);
+                std::FILE* fp = std::fopen(path, "r");
+                if (!fp) continue;
+                char buf[512] = "";
+                const size_t n = std::fread(buf, 1, sizeof(buf) - 1, fp);
+                std::fclose(fp);
+                buf[n] = 0;
+                char* open = std::strchr(buf, '(');
+                char* close = std::strrchr(buf, ')');
+                if (!open || !close) continue;
+                const std::string name(open + 1, close);
+                unsigned long long utime = 0, stime = 0;
+                // after ") ": state and 10 fields, then utime and stime
+                if (std::sscanf(close + 2, "%*c %*d %*d %*d %*d %*d %*u %*u %*u %*u %*u %llu %llu", &utime, &stime) != 2)
+                  continue;
+                cpu[tid] = utime + stime;
+                if (const auto it = last_cpu.find(tid); it != last_cpu.end() && s > 0.5) {
+                  const double pct = (cpu[tid] - it->second) * 100.0 / sysconf(_SC_CLK_TCK) / s;
+                  if (pct >= 5.0) busy.emplace_back(pct, name + "/" + std::to_string(tid));
+                }
+              }
+              closedir(dir);
+            }
+            last_cpu = std::move(cpu);
+            std::sort(busy.begin(), busy.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+            std::string line;
+            for (size_t i = 0; i < busy.size() && i < 6; ++i) {
+              char item[96];
+              std::snprintf(item, sizeof(item), "%s%s %.0f%%", i ? ", " : "", busy[i].second.c_str(), busy[i].first);
+              line += item;
+            }
+            if (!line.empty()) std::fprintf(stderr, "[threads] %s\n", line.c_str());
+          }
+          last_frames = frames_now;
+          last_retraces = retraces_now;
+          last_render = render_now;
+          last_wait = wait_now;
+          last_t = t;
         }
 #endif
         last_present = std::chrono::steady_clock::now();

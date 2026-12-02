@@ -11,8 +11,14 @@
     <!-- Meta Quest: the game on a giant screen in the headset (OpenXR, cpp/xr_layer.cpp). The
          Khronos loader's library adds its own permissions and queries. -->
     <uses-feature android:name="android.hardware.vr.headtracking" android:required="false" android:version="1" />
+    <!-- The room around the screen outside the immersive mode (XR_FB_passthrough). -->
+    <uses-feature android:name="com.oculus.feature.PASSTHROUGH" android:required="false" />
 
     <uses-permission android:name="android.permission.VIBRATE" />
+    <!-- The virtual room: the room's walls, floor and ceiling (the headset's room layout) -->
+    <uses-permission android:name="com.oculus.permission.USE_SCENE" />
+    <uses-permission android:name="horizonos.permission.USE_ANCHOR_API" />
+    <uses-permission android:name="com.oculus.permission.USE_ANCHOR_API" />
     <!-- The player's disc images in the headset's Downloads folder (cpp/android_main.cpp). -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />

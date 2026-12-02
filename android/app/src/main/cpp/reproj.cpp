@@ -30,7 +30,14 @@ constexpr int kStep = 3;          // a vertex every this many depth texels
 constexpr float kNear = 0.02f;    // m: nearer than this is clipped
 
 unsigned g_panel_w = 0, g_panel_h = 0;
-GLuint g_color = 0, g_depth = 0;  // the source's textures
+// The source's textures, a few in turn: a picture goes into one the GPU is
+// done with (one still read by the frames in flight would make the upload
+// wait for them, or the driver copy the 19 MB image, at every picture).
+constexpr int kSources = 3;
+GLuint g_colors[kSources] = {}, g_depths[kSources] = {};
+unsigned g_depth_ws[kSources] = {}, g_depth_hs[kSources] = {};
+int g_source = 0;  // the one shown
+GLuint g_color = 0, g_depth = 0;  // g_source's
 unsigned g_depth_w = 0, g_depth_h = 0;
 GLuint g_grid_vbo = 0, g_grid_ibo = 0, g_grid_vao = 0;
 GLsizei g_grid_indices = 0;
@@ -283,14 +290,17 @@ bool init(unsigned panel_width, unsigned panel_height) {
   c_rect = glGetUniformLocation(g_copy, "u_rect");
   glGenVertexArrays(1, &g_copy_vao);
 
-  glGenTextures(1, &g_color);
-  glBindTexture(GL_TEXTURE_2D, g_color);
-  glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, 3 * panel_width, panel_height);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glGenTextures(kSources, g_colors);
+  for (int i = 0; i < kSources; ++i) {
+    glBindTexture(GL_TEXTURE_2D, g_colors[i]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_SRGB8_ALPHA8, 3 * panel_width, panel_height);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  }
   glBindTexture(GL_TEXTURE_2D, 0);
+  g_color = g_colors[0];
   g_ok = glGetError() == GL_NO_ERROR;
   RLOG("reprojection: %s", g_ok ? "ready" : "GL objects failed");
   return g_ok;
@@ -299,19 +309,25 @@ bool init(unsigned panel_width, unsigned panel_height) {
 void set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
                 unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu) {
   if (!g_ok || height != g_panel_h || width > 3 * g_panel_w || depth_width < 2) return;
+  const int s = (g_source + 1) % kSources;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-  glBindTexture(GL_TEXTURE_2D, g_color);
+  glBindTexture(GL_TEXTURE_2D, g_colors[s]);
   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-  if (!g_depth || g_depth_w != depth_width || g_depth_h != depth_height) {
-    if (g_depth) glDeleteTextures(1, &g_depth);
-    glGenTextures(1, &g_depth);
-    glBindTexture(GL_TEXTURE_2D, g_depth);
+  if (!g_depths[s] || g_depth_ws[s] != depth_width || g_depth_hs[s] != depth_height) {
+    if (g_depths[s]) glDeleteTextures(1, &g_depths[s]);
+    glGenTextures(1, &g_depths[s]);
+    glBindTexture(GL_TEXTURE_2D, g_depths[s]);
     glTexStorage2D(GL_TEXTURE_2D, 1, GL_R16F, depth_width, depth_height);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-    g_depth_w = depth_width;
-    g_depth_h = depth_height;
+    g_depth_ws[s] = depth_width;
+    g_depth_hs[s] = depth_height;
   }
+  g_source = s;
+  g_color = g_colors[s];
+  g_depth = g_depths[s];
+  g_depth_w = depth_width;
+  g_depth_h = depth_height;
   glBindTexture(GL_TEXTURE_2D, g_depth);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, depth_width, depth_height, GL_RED, GL_HALF_FLOAT, depth);
@@ -372,7 +388,13 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
     glUniform2f(u_cscale, 1.0f / 3.0f, 1.0f);
     glUniform2f(u_coffset, static_cast<float>(e) / 3.0f, 0.0f);
     glViewport(static_cast<GLint>(e * g_panel_w), 0, g_panel_w, g_panel_h);
+    // A viewport does not clip: what the reprojection throws past this eye's
+    // edge (the head has turned since the picture was drawn) would be drawn
+    // into the other eye's half, and win its depth test. Scissor to the eye.
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(static_cast<GLint>(e * g_panel_w), 0, g_panel_w, g_panel_h);
     glDrawElements(GL_TRIANGLES, g_grid_indices, GL_UNSIGNED_INT, nullptr);
+    glDisable(GL_SCISSOR_TEST);
   }
   glBindVertexArray(0);
   glDisable(GL_DEPTH_TEST);

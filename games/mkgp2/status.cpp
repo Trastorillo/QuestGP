@@ -73,7 +73,7 @@ void read(const gekko::u8* base, app::GameStatus* s) {
     case 0x25: case 0x26: case 0x2A:  // the race's introduction, loading
       s->scene = Scene::Racing, chosen = true;
       break;
-    case 0x2B: case 0x2C: s->scene = Scene::Racing, chosen = on_track = true; break;
+    case 0x2B: case 0x2C: s->scene = Scene::Racing, s->on_track = chosen = on_track = true; break;
     case 0x2D: case 0x34:  // coins, "Continue?"; the hand-over to the results
       s->scene = Scene::Finished, chosen = on_track = true;
       break;

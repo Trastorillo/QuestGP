@@ -118,6 +118,10 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
     warn("unknown aspect_ratio \"" + *aspect + "\" (kept " + aspect_name(s.aspect) + ")");
   s.internal_resolution = static_cast<u32>(
       std::clamp(video["internal_resolution"].value_or(static_cast<int>(s.internal_resolution)), 0, 8));
+  if (const auto xr = video["xr_resolution"].value<double>())
+    s.xr_resolution = *xr <= 0.0 ? 0.0f : std::clamp(static_cast<float>(std::round(*xr * 2.0) / 2.0), 1.0f, 8.0f);
+  s.xr_frame_skip = video["xr_frame_skip"].value_or(s.xr_frame_skip);
+  s.xr_dynamic_resolution = video["xr_dynamic_resolution"].value_or(s.xr_dynamic_resolution);
   s.vsync = video["vsync"].value_or(s.vsync);
   s.even_pacing = video["even_pacing"].value_or(s.even_pacing);
   s.volume = std::clamp(root["audio"]["volume"].value_or(s.volume), 0, 100);
@@ -160,7 +164,19 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
       << "\"\n"
          "# 1 to 8 times the game's 640x528, or 0 to match the window's size.\n"
          "internal_resolution = "
-      << s.internal_resolution << "\nvsync = " << (s.vsync ? "true" : "false")
+      << s.internal_resolution
+      << "\n"
+         "# Meta Quest: its own, in half steps (2.5 is 2.5 times), or 0 for internal_resolution.\n"
+         "xr_resolution = "
+      << s.xr_resolution
+      << "\n"
+         "# Meta Quest: frames the GPU is too late for are not drawn, so the game keeps its speed.\n"
+         "xr_frame_skip = "
+      << (s.xr_frame_skip ? "true" : "false")
+      << "\n"
+         "# Meta Quest: xr_resolution is the most; lower (to 1.5) while the GPU is too late.\n"
+         "xr_dynamic_resolution = "
+      << (s.xr_dynamic_resolution ? "true" : "false") << "\nvsync = " << (s.vsync ? "true" : "false")
       << "\n"
          "# Show each frame on the game's own 60 Hz tick, as the cabinet's display does: evenly\n"
          "# spaced frames (smoother with FreeSync or G-Sync), about half a frame later.\n"

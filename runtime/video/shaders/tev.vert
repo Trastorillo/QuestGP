@@ -52,14 +52,24 @@ layout(location = 11) flat out vec3 v_depthfn;
 // the immersive and window draws (the eye's 1 / distance is written), 0 for
 // the rest (written as 0: no depth of the eye's).
 layout(location = 12) flat out float v_eyez;
+// The fog's depth (tev.frag fog_depth): from the game's own camera, not the
+// one moved back (camera: the game's fog was made for its distance; moved
+// back, everything was further into it and the track darkened away from the
+// kart). Immersive and window draws: the vertex in that camera's view space
+// (w = 1; its distance through the depth function); the rest: the game's
+// clip z and w (w = 0).
+layout(location = 13) out vec4 v_fog;
 
 void main() {
   vec4 pos = in_pos + camera;
   v_view = vec3(0.0);
   v_depthfn = vec3(0.0);
   v_eyez = immersive.x != 0.0 ? 1.0 : 0.0;
+  v_fog = vec4(in_pos.z, in_pos.w, 0.0, 0.0);
   if (immersive.x != 0.0) {
     vec3 v = vec3(unproject.x * pos.x + unproject.y * pos.w, unproject.z * pos.y + unproject.w * pos.w, -pos.w);
+    v_fog = vec4(unproject.x * in_pos.x + unproject.y * in_pos.w, unproject.z * in_pos.y + unproject.w * in_pos.w,
+                 -in_pos.w, 1.0);
     // The depth is the game's function of the view depth (its fog, its depth
     // tests and decal offsets stay as they were), taken of the distance from
     // the camera instead: right in every direction the player looks, also

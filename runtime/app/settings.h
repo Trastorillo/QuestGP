@@ -34,6 +34,15 @@ struct Settings {
   int window_width = 1280, window_height = 720;  // the window's size when not fullscreen, at 100% display scale
   AspectRatio aspect = AspectRatio::Auto;
   u32 internal_resolution = 0;  // 0: from the window's size, else 1 to 8 times 640x528
+  // The headset's own (Meta Quest), in half steps (1.5x, 2.5x: between the
+  // whole ones, which its GPU finds a big jump); 0: internal_resolution's.
+  float xr_resolution = 0.0f;
+  // Meta Quest: a frame the renderer is too late for is not drawn, so the game
+  // keeps its speed (the headset shows the last picture, reprojected).
+  bool xr_frame_skip = true;
+  // Meta Quest: xr_resolution is the most; lower (to 1.5x) while the GPU is
+  // too late for the game's frames, back up once it has time again.
+  bool xr_dynamic_resolution = true;
   bool vsync = true;
   bool even_pacing = false;  // show each frame at the game's next retrace (even, for FreeSync/G-Sync)
 

@@ -24,4 +24,7 @@ if(NOT SDL3_FOUND)
     URL_HASH SHA256=7322236cd12090c3eb40b9728be4d49c76f66ad17d04369584d4ecad5cf77c68
     DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
   FetchContent_MakeAvailable(SDL3)
+  # The Vulkan pipelines kept on disk (cmake/sdl3_pipeline_cache.cmake).
+  set(SDL3_VULKAN_SOURCE "${sdl3_SOURCE_DIR}/src/gpu/vulkan/SDL_gpu_vulkan.c")
+  include(${CMAKE_CURRENT_LIST_DIR}/sdl3_pipeline_cache.cmake)
 endif()

@@ -231,4 +231,136 @@ void XfUnit::transform_lit(const InputVertex& in, TransformedVertex& out) const 
   out.color[1] = num_colors_ >= 2 ? pack(colors[1]) : 0;
 }
 
+namespace {
+
+using UnlitBatch = XfUnit::UnlitBatch;
+constexpr u32 kBatch = UnlitBatch::kSize;
+constexpr float kZeros[kBatch] = {};
+constexpr auto kOnes = [] {
+  std::array<float, kBatch> a{};
+  for (float& v : a) v = 1.0f;
+  return a;
+}();
+
+// texgen() for a regular generator, over a batch: the sources' NaNs become
+// 1, then the texture matrix, the dual texture (post) matrix, and q = 0's
+// special case. (`x != x`: std::isnan, in a form compilers vectorise.)
+template <bool kStq, bool kDual, bool kNormalize>
+void regular_texgens(const XfUnit::UnlitDraw::Gen& g, const float* xs, const float* ys, const float* zs, float* ox,
+                     float* oy, float* oz, u32 n) {
+  const float* m = g.m;
+  const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+  const float m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
+  const float* p = g.post;
+  const float p0 = p[0], p1 = p[1], p2 = p[2], p3 = p[3], p4 = p[4], p5 = p[5], p6 = p[6], p7 = p[7];
+  const float p8 = p[8], p9 = p[9], p10 = p[10], p11 = p[11];
+  for (u32 i = 0; i < n; ++i) {
+    float sx = xs[i], sy = ys[i], sz = zs[i];
+    sx = sx != sx ? 1.0f : sx;
+    sy = sy != sy ? 1.0f : sy;
+    sz = sz != sz ? 1.0f : sz;
+    float dx = m0 * sx + m1 * sy + m2 * sz + m3;
+    float dy = m4 * sx + m5 * sy + m6 * sz + m7;
+    float dz = kStq ? m8 * sx + m9 * sy + m10 * sz + m11 : 1.0f;
+    if constexpr (kDual) {
+      if constexpr (kNormalize) {
+        const float len = std::sqrt(dx * dx + dy * dy + dz * dz);
+        const bool scale = len != 0.0f;
+        dx = scale ? dx / len : dx, dy = scale ? dy / len : dy, dz = scale ? dz / len : dz;
+      }
+      const float px = p0 * dx + p1 * dy + p2 * dz + p3;
+      const float py = p4 * dx + p5 * dy + p6 * dz + p7;
+      const float pz = p8 * dx + p9 * dy + p10 * dz + p11;
+      dx = px, dy = py, dz = pz;
+    }
+    // q = 0: std::clamp(d / 2, -1, 1).
+    const float hx = dx / 2.0f, hy = dy / 2.0f;
+    const float cx = hx < -1.0f ? -1.0f : (1.0f < hx ? 1.0f : hx);
+    const float cy = hy < -1.0f ? -1.0f : (1.0f < hy ? 1.0f : hy);
+    const bool q0 = dz == 0.0f;
+    ox[i] = q0 ? cx : dx, oy[i] = q0 ? cy : dy, oz[i] = dz;
+  }
+}
+
+}  // namespace
+
+void XfUnit::transform_unlit(const UnlitDraw& d, UnlitBatch& b, u32 n) {
+  // As transform() and texgen(), expression for expression.
+  const float* m = d.m;
+  const float m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3], m4 = m[4], m5 = m[5], m6 = m[6], m7 = m[7];
+  const float m8 = m[8], m9 = m[9], m10 = m[10], m11 = m[11];
+  const float p0 = d.proj[0], p1 = d.proj[1], p2 = d.proj[2], p3 = d.proj[3], p4 = d.proj[4], p5 = d.proj[5];
+  if (d.perspective) {
+    for (u32 i = 0; i < n; ++i) {
+      const float x = b.x[i], y = b.y[i], z = b.z[i];
+      const float vx = m0 * x + m1 * y + m2 * z + m3;
+      const float vy = m4 * x + m5 * y + m6 * z + m7;
+      const float vz = m8 * x + m9 * y + m10 * z + m11;
+      b.clip[0][i] = p0 * vx + p1 * vz;
+      b.clip[1][i] = p2 * vy + p3 * vz;
+      b.clip[2][i] = (p4 * vz + p5) * (1.0f - 1e-7f);
+      b.clip[3][i] = -vz;
+    }
+  } else {
+    for (u32 i = 0; i < n; ++i) {
+      const float x = b.x[i], y = b.y[i], z = b.z[i];
+      const float vx = m0 * x + m1 * y + m2 * z + m3;
+      const float vy = m4 * x + m5 * y + m6 * z + m7;
+      const float vz = m8 * x + m9 * y + m10 * z + m11;
+      b.clip[0][i] = p0 * vx + p1;
+      b.clip[1][i] = p2 * vy + p3;
+      b.clip[2][i] = p4 * vz + p5;
+      b.clip[3][i] = 1.0f;
+    }
+  }
+
+  // Colours, unlit: from the vertex or the material register (colour 1 is
+  // white in these vertices).
+  const u32 mask0 = d.vertex_mask[0], material0 = d.material[0] & ~mask0;
+  const u32 c1 = d.vertex_mask[1] | (d.material[1] & ~d.vertex_mask[1]);
+  for (u32 i = 0; i < n; ++i) b.colors[0][i] = (b.color[i] & mask0) | material0;
+
+  for (u32 k = 0; k < d.num_texgens; ++k) {
+    const UnlitDraw::Gen& g = d.gen[k];
+    float* ox = b.tex[k][0];
+    float* oy = b.tex[k][1];
+    float* oz = b.tex[k][2];
+    if (g.kind >= 4) {  // colour 0 / colour 1: red and green become s and t
+      for (u32 i = 0; i < n; ++i) {
+        const u32 c = g.kind == 4 ? b.colors[0][i] : c1;
+        ox[i] = static_cast<float>(c & 0xFF) / 255.0f, oy[i] = static_cast<float>((c >> 8) & 0xFF) / 255.0f;
+        oz[i] = 1.0f;
+      }
+      continue;
+    }
+    // The source rows: position, texture coordinate 0, zeros (colours), or
+    // another texture coordinate (absent: 0, 0, then 1); z is 1 without abc1.
+    const float* xs = kZeros;
+    const float* ys = kZeros;
+    const float* zs = kZeros;
+    switch (g.kind) {
+      case 0: xs = b.x, ys = b.y, zs = b.z; break;
+      case 1: xs = b.s, ys = b.t, zs = kOnes.data(); break;
+      case 2: break;
+      default: zs = kOnes.data(); break;
+    }
+    if (!g.abc1) zs = kOnes.data();
+    const bool dual = d.dual_tex;
+    if (g.stq) {
+      if (!dual) regular_texgens<true, false, false>(g, xs, ys, zs, ox, oy, oz, n);
+      else if (!g.post_normalize) regular_texgens<true, true, false>(g, xs, ys, zs, ox, oy, oz, n);
+      else regular_texgens<true, true, true>(g, xs, ys, zs, ox, oy, oz, n);
+    } else {
+      if (!dual) regular_texgens<false, false, false>(g, xs, ys, zs, ox, oy, oz, n);
+      else if (!g.post_normalize) regular_texgens<false, true, false>(g, xs, ys, zs, ox, oy, oz, n);
+      else regular_texgens<false, true, true>(g, xs, ys, zs, ox, oy, oz, n);
+    }
+  }
+
+  if (d.num_colors < 1)
+    for (u32 i = 0; i < n; ++i) b.colors[0][i] = 0;
+  const u32 out1 = d.num_colors >= 2 ? c1 : 0;
+  for (u32 i = 0; i < n; ++i) b.colors[1][i] = out1;
+}
+
 }  // namespace gx

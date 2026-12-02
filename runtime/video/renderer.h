@@ -16,6 +16,7 @@
 
 #include <atomic>
 #include <condition_variable>
+#include <cstdio>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -54,6 +55,8 @@ struct Image {
 class FrameQueue final : public gx::FrameOutput {
  public:
   explicit FrameQueue(std::size_t max_pending = 2) : max_pending_(max_pending) {}
+  // Frames waiting for the renderer (another is waiting: it is behind).
+  std::size_t pending() const { return pending_.load(std::memory_order_acquire); }
   void submit(std::unique_ptr<gx::Frame> frame) override;
   void wait_for_room() override;
   std::unique_ptr<gx::Frame> recycle() override;
@@ -104,11 +107,12 @@ class Renderer {
 
   // `window` may be null: frames are then rendered off screen (for
   // screenshots). `scale` is the internal resolution (1 = native).
-  bool init(SDL_Window* window, u32 scale, std::string* error);
+  bool init(SDL_Window* window, float scale, std::string* error);
 
   // Changes the internal resolution from the next frame on.
-  void set_scale(u32 scale);
-  u32 scale() const { return scale_; }
+  // Not only whole: the headset's 2.5x (the EFB's size rounded to pixels).
+  void set_scale(float scale);
+  float scale() const { return scale_; }
   // Waits for the display's refresh to present (else presents at once,
   // tearing if need be).
   void set_vsync(bool vsync);
@@ -146,7 +150,19 @@ class Renderer {
   // specialisation constants set; draws use the ubershader until it is ready.
   // Off (the desktop): the ubershader only, as before.
   void set_specialise(bool on) { specialise_ = on; }
+  // A file of the specialised shaders the game has asked for: compiled again
+  // in the background from the first frame (the attract mode, the menus), so a
+  // race does not wait for them; new ones are added as they come.
+  // The compiled pipelines go beside it (SDL's Vulkan backend, patched by
+  // cmake/sdl3_pipeline_cache.cmake): the next start reads them instead of
+  // compiling them all again.
+  void set_specialise_cache(std::string path);
   u32 specialised_ready() const { return spec_ready_count_; }
+  // Waiting for the compiling thread (a backlog, or new ones all the time).
+  u32 specialised_queued() {
+    std::lock_guard lock(spec_mutex_);
+    return static_cast<u32>(spec_queue_.size());
+  }
   // The headset's 3D screen: each frame drawn once per eye, perspective draws
   // shifted (tev.vert); `strength` is the eyes' separation at infinity in
   // host NDC (0.03 ~ a 4 m screen's 6 cm). Off: one picture for both eyes.
@@ -199,6 +215,13 @@ class Renderer {
   // redraw() presents it). If `capture` is given and the frame has an XFB, it
   // receives the XFB image (at the internal resolution).
   void render(const gx::Frame& frame, Image* capture = nullptr, bool present = true);
+  // A frame not drawn (frame skipping: the renderer is behind and the game
+  // keeps its speed): its textures still uploaded and released, and what it
+  // draws into textures before its picture (shadow maps, reflections) still
+  // drawn; its picture is not, and nothing is shown. Not for a frame with
+  // EFB readbacks (the game waits for what they read).
+  void skip(const gx::Frame& frame);
+  u64 frames_skipped() const { return frames_skipped_; }
 
   const char* driver() const;
   u32 live_textures() const { return static_cast<u32>(textures_.size()); }
@@ -240,7 +263,20 @@ class Renderer {
   std::condition_variable spec_cv_;
   std::deque<TevUid> spec_queue_;
   std::vector<SpecEntry> spec_done_;
-  std::thread spec_thread_;
+  // A few at once: one took ~0.35 s on the Quest, and a new course asks for
+  // dozens (drawn with the slow ubershader meanwhile).
+  static constexpr unsigned kSpecThreads = 3;
+  std::vector<std::thread> spec_threads_;
+  // The file (set_specialise_cache). Its version changes with what a TevUid
+  // holds (specialised()): an old file is started again.
+  static constexpr u32 kSpecCacheVersion = 3;
+  static constexpr u32 kSpecCacheMax = 4096;
+  std::string spec_cache_path_;
+  bool spec_cache_loaded_ = false;
+  std::FILE* spec_cache_ = nullptr;
+  u32 spec_cache_count_ = 0;
+  void spec_cache_load();
+  void spec_enqueue(const TevUid& uid, bool now);
   bool spec_stop_ = false;
   static u64 uid_hash(const TevUid& uid);
   SDL_GPUGraphicsPipeline* specialised(gx::PipelineKey key, const gx::PixelUniforms& u);
@@ -360,7 +396,11 @@ class Renderer {
   Overlay* overlay_ = nullptr;
   u32 last_xfb_ = 0;  // texture handle of the last frame presented
   float last_aspect_ = 4.0f / 3.0f;
-  u32 scale_ = 1, requested_scale_ = 1;
+  float scale_ = 1, requested_scale_ = 1;
+  u64 frames_skipped_ = 0;
+  // to_picture_ for `f`: false for the commands that draw a texture before
+  // the picture (up to a texture copy the EFB is cleared after).
+  void mark_picture(const gx::Frame& f);
   u32 efb_logical_width_ = 0;         // in EFB pixels (640, or wider)
   u32 efb_width_ = 0, efb_height_ = 0;  // in host pixels
   SDL_GPUTexture* efb_color_ = nullptr;

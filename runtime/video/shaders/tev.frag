@@ -40,8 +40,22 @@ float frag_depth() {
                           : kNearBand * r / v_depthfn.x;
 }
 #else
+layout(location = 11) flat in vec3 v_depthfn;
 float frag_depth() { return gl_FragCoord.z; }
 #endif
+
+// The fog's depth: the game's depth from its own camera (tev.vert v_fog),
+// the same as the fragment's while the camera is not moved back.
+layout(location = 13) in vec4 v_fog;
+float fog_depth() {
+  if (v_fog.w > 0.5) {
+    float r = max(length(v_fog.xyz), 1e-4);
+    const float kNearBand = 1.0 / 64.0;
+    return r >= v_depthfn.x ? kNearBand + (1.0 - kNearBand) * clamp(v_depthfn.y + v_depthfn.z / r, 0.0, 1.0)
+                            : kNearBand * r / v_depthfn.x;
+  }
+  return abs(v_fog.y) > 1e-6 ? clamp(v_fog.x / v_fog.y, 0.0, 1.0) : gl_FragCoord.z;
+}
 
 layout(set = 2, binding = 0) uniform sampler2D tex0;
 layout(set = 2, binding = 1) uniform sampler2D tex1;
@@ -578,7 +592,7 @@ void main() {
   uint fog_param3 = misc_fog3();
   uint fog_fn = bitfieldExtract(fog_param3, 21, 3);
   if (fog_fn != 0u) {
-    int zcoord = clamp(int(frag_depth() * 16777216.0), 0, 0xFFFFFF);
+    int zcoord = clamp(int(fog_depth() * 16777216.0), 0, 0xFFFFFF);
     float ze;
     if (bitfieldExtract(fog_param3, 20, 1) == 0u) {
       ze = (fog_f.x * 16777216.0) / float(fog_i.y - (zcoord >> fog_i.w));  // perspective
@@ -617,7 +631,8 @@ void main() {
 
   out_color.rgb = vec3(result.rgb) / 255.0;
   uint dst_alpha = misc2_dst_alpha();
-  out_color.a = dst_alpha != 0u ? float(bitfieldExtract(dst_alpha, 0, 8)) / 255.0 : float(result.a) / 255.0;
+  // The value from the uniform: the specialised constant only says it's on.
+  out_color.a = dst_alpha != 0u ? float(bitfieldExtract(misc2.x, 0, 8)) / 255.0 : float(result.a) / 255.0;
 #ifdef IMMERSIVE_DEPTH
   gl_FragDepth = frag_depth();
 #endif

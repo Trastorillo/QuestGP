@@ -66,6 +66,49 @@ class XfUnit {
   // to inline: it runs for every vertex.
   GX_INLINE void transform(const InputVertex& in, TransformedVertex& out) const;
 
+  // Draws that need no lighting or normals, of vertices without matrix
+  // indices and with only a position, colour 0 and texture coordinate 0
+  // (VertexLoader::fast()), the busiest courses' usual draw: what transform()
+  // works out per vertex worked out once per draw (after prepare()), and
+  // the vertices transformed a batch at a time, one attribute after the
+  // other, in arrays of their own, so that the compiler can do several
+  // vertices at once with SIMD instructions and the CPU overlap the next
+  // vertices' work with the long chains of dependent arithmetic of the
+  // last. (One vertex at a time, written float by float into a
+  // TransformedVertex and copied on in 16 byte blocks, an ARM core spent
+  // most of the time waiting.) Gives the same results as transform(), bit
+  // for bit: each vertex gets the same operations in the same order.
+  struct UnlitBatch {
+    static constexpr u32 kSize = 32;
+    // In: the vertices (VertexLoader::decode_fast()).
+    float x[kSize], y[kSize], z[kSize], s[kSize], t[kSize];
+    u32 color[kSize];
+    // Out: as TransformedVertex has them.
+    float clip[4][kSize];
+    u32 colors[2][kSize];
+    float tex[8][3][kSize];  // the generated ones (the rest: 0, 0, 1)
+  };
+  struct UnlitDraw {
+    const float* m;  // position matrix
+    float proj[6];
+    bool perspective;
+    u32 num_colors, num_texgens;
+    u32 vertex_mask[2];  // the bits of each channel's colour from the vertex (the rest: the material)
+    u32 material[2];
+    bool dual_tex;
+    struct Gen {
+      u32 kind;  // 0 position, 1 texture coordinate 0, 2 zeros, 3 another texture coordinate (0, 0, 1), 4/5 colour 0/1
+      bool stq, abc1, post_normalize;
+      const float* m;     // texture matrix
+      const float* post;  // dual texture (post) matrix
+    } gen[8];
+  };
+  bool unlit() const { return !lighting_ && !normals_; }
+  // `posmtx` and `texmtx`: the draw's matrix rows.
+  UnlitDraw unlit_draw(u8 posmtx, const u8* texmtx) const;
+  // Transforms the first `n` vertices of `b`.
+  static void transform_unlit(const UnlitDraw& d, UnlitBatch& b, u32 n);
+
  private:
   struct Channel {
     bool material_from_vertex, lighting, ambient_from_vertex;
@@ -193,6 +236,35 @@ GX_INLINE void XfUnit::transform(const InputVertex& in, TransformedVertex& out) 
   auto pack = [](const u8* c) { return c[0] | (u32{c[1]} << 8) | (u32{c[2]} << 16) | (u32{c[3]} << 24); };
   out.color[0] = num_colors_ >= 1 ? pack(colors[0]) : 0;
   out.color[1] = num_colors_ >= 2 ? pack(colors[1]) : 0;
+}
+
+inline XfUnit::UnlitDraw XfUnit::unlit_draw(u8 posmtx, const u8* texmtx) const {
+  UnlitDraw d;  // (gen: the first num_texgens)
+  d.m = &fmem_[XF_POS_MATRICES + posmtx * 4];
+  for (u32 i = 0; i < 6; ++i) d.proj[i] = proj_[i];
+  d.perspective = perspective_;
+  d.num_colors = num_colors_;
+  d.num_texgens = num_texgens_;
+  auto pack = [](const u8* c) { return c[0] | (u32{c[1]} << 8) | (u32{c[2]} << 16) | (u32{c[3]} << 24); };
+  for (u32 c = 0; c < 2; ++c) {
+    d.vertex_mask[c] = (color_[c].material_from_vertex ? 0x00FFFFFFu : 0u) | (alpha_[c].material_from_vertex ? 0xFF000000u : 0u);
+    d.material[c] = pack(material_[c]);
+  }
+  d.dual_tex = dual_tex_;
+  for (u32 i = 0; i < num_texgens_; ++i) {
+    const TexGen& tg = texgens_[i];
+    UnlitDraw::Gen& g = d.gen[i];
+    if (tg.type == 0) {
+      // (Sources 1, 3 and 4, the normals, are not unlit.)
+      g.kind = tg.source == 0 ? 0 : tg.source == 5 ? 1 : tg.source == 2 ? 2 : 3;
+    } else {  // (type 1, emboss, is not unlit)
+      g.kind = 4 + (tg.type & 1);
+    }
+    g.stq = tg.stq, g.abc1 = tg.abc1, g.post_normalize = tg.post_normalize;
+    g.m = &fmem_[XF_POS_MATRICES + texmtx[i] * 4];
+    g.post = &fmem_[XF_POST_MATRICES + tg.post_row * 4];
+  }
+  return d;
 }
 
 }  // namespace gx

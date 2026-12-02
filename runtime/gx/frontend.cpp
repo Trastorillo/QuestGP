@@ -929,22 +929,92 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   clip_.resize(count);
   skip_.resize(count);
   const u32 mia = xf_.reg(XF_MATRIX_INDEX_A), mib = xf_.reg(XF_MATRIX_INDEX_B);
-  TransformedVertex t{};  // an emboss generator may read a later, not yet written coordinate
   timer.transform_starts();
   add(stats_.vertices, count);
   xf_.prepare();
   loader_.begin(mia, mib, input_);
-  xf_.begin(t);
-  for (u32 i = 0; i < count; ++i) {
-    loader_.load(vertices.data() + std::size_t{i} * stride, input_);
-    xf_.transform(input_, t);
-    Vertex& v = f.vertices[base + i];
-    vp.apply(t.clip, v.pos);
-    v.color[0] = t.color[0];
-    v.color[1] = t.color[1];
-    std::memcpy(v.tex, t.tex, sizeof(v.tex));
-    std::memcpy(clip_[i].data(), t.clip, sizeof(t.clip));
-    skip_[i] = input_.skip;
+  if (loader_.fast() && xf_.unlit()) {
+    // The busiest courses' usual draw (see XfUnit::transform_unlit).
+    const XfUnit::UnlitDraw d = xf_.unlit_draw(input_.posmtx, input_.texmtx);
+    float pos[3] = {input_.pos[0], input_.pos[1], input_.pos[2]}, st[2] = {0.0f, 0.0f};
+    u32 color = 0xFFFFFFFFu;
+    bool skip = false;
+    const u8* src = vertices.data();
+    Vertex* out = f.vertices.data() + base;
+    const VertexLoader::FastLayout layout = loader_.fast_layout();
+    const u32 texgens = d.num_texgens;
+    // What every vertex has where no generator writes.
+    Vertex blank;
+    for (auto& t : blank.tex) t[0] = t[1] = 0.0f, t[2] = 1.0f;
+    // Viewport::apply's constants.
+    const float sx = 2.0f / vp.efb_width, sy = 2.0f / kEfbHeight, sz = 1.0f / 16777216.0f;
+    XfUnit::UnlitBatch b;
+    for (u32 first_vertex = 0; first_vertex < count; first_vertex += XfUnit::UnlitBatch::kSize) {
+      const u32 n = std::min<u32>(XfUnit::UnlitBatch::kSize, count - first_vertex);
+      for (u32 i = 0; i < n; ++i, src += stride) {
+        VertexLoader::decode_fast(layout, src, pos, color, st, skip);
+        b.x[i] = pos[0], b.y[i] = pos[1], b.z[i] = pos[2];
+        b.s[i] = st[0], b.t[i] = st[1];
+        b.color[i] = color;
+        skip_[first_vertex + i] = skip;
+      }
+      XfUnit::transform_unlit(d, b, n);
+      // Viewport::apply, into the clip coordinates' rows.
+      float hx[XfUnit::UnlitBatch::kSize], hy[XfUnit::UnlitBatch::kSize], hz[XfUnit::UnlitBatch::kSize];
+      for (u32 i = 0; i < n; ++i) {
+        const float w = b.clip[3][i];
+        hx[i] = (b.clip[0][i] * vp.wd + vp.x0 * w) * sx - w;
+        hy[i] = w - (b.clip[1][i] * vp.ht + vp.y0 * w) * sy;
+        hz[i] = (b.clip[2][i] * vp.zrange + vp.farz * w) * sz;
+      }
+      // (Stored straight to their places: a vertex put together in a local
+      // and copied on would be stored float by float and loaded back in 16
+      // byte blocks, the stall this path avoids.)
+      auto common = [&](Vertex& v, u32 i) {
+        v.pos[0] = hx[i], v.pos[1] = hy[i], v.pos[2] = hz[i], v.pos[3] = b.clip[3][i];
+        v.color[0] = b.colors[0][i], v.color[1] = b.colors[1][i];
+        float* c = clip_[first_vertex + i].data();
+        c[0] = b.clip[0][i], c[1] = b.clip[1][i], c[2] = b.clip[2][i], c[3] = b.clip[3][i];
+      };
+      if (texgens == 1) {  // the usual
+        for (u32 i = 0; i < n; ++i) {
+          Vertex& v = out[first_vertex + i];
+          common(v, i);
+          v.tex[0][0] = b.tex[0][0][i], v.tex[0][1] = b.tex[0][1][i], v.tex[0][2] = b.tex[0][2][i];
+          std::memcpy(&v.tex[1], &blank.tex[1], sizeof(v.tex) - sizeof(v.tex[0]));
+        }
+      } else {
+        for (u32 i = 0; i < n; ++i) {
+          Vertex& v = out[first_vertex + i];
+          std::memcpy(v.tex, blank.tex, sizeof(v.tex));
+          common(v, i);
+          for (u32 k = 0; k < texgens; ++k)
+            v.tex[k][0] = b.tex[k][0][i], v.tex[k][1] = b.tex[k][1][i], v.tex[k][2] = b.tex[k][2][i];
+        }
+      }
+    }
+    // The input vertex as load() would have left it (a later draw may lack
+    // a position, and keep the last one).
+    for (u32 k = 0; k < 3; ++k) input_.pos[k] = pos[k];
+    input_.color[0] = {static_cast<u8>(color), static_cast<u8>(color >> 8), static_cast<u8>(color >> 16),
+                       static_cast<u8>(color >> 24)};
+    input_.color[1] = {0xFF, 0xFF, 0xFF, 0xFF};
+    input_.tex[0][0] = st[0], input_.tex[0][1] = st[1];
+    input_.skip = skip;
+  } else {
+    TransformedVertex t{};  // an emboss generator may read a later, not yet written coordinate
+    xf_.begin(t);
+    for (u32 i = 0; i < count; ++i) {
+      loader_.load(vertices.data() + std::size_t{i} * stride, input_);
+      xf_.transform(input_, t);
+      Vertex& v = f.vertices[base + i];
+      vp.apply(t.clip, v.pos);
+      v.color[0] = t.color[0];
+      v.color[1] = t.color[1];
+      std::memcpy(v.tex, t.tex, sizeof(v.tex));
+      std::memcpy(clip_[i].data(), t.clip, sizeof(t.clip));
+      skip_[i] = input_.skip;
+    }
   }
 
   const u32 first = static_cast<u32>(f.indices.size());
@@ -1017,20 +1087,27 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   bool screen_layer = false;
   float draw_w_min = 0.0f;
   if (xf_.perspective()) {
-    float w0 = f.vertices[base].pos[3], w_min = w0, w_max = w0, x_min = 1e9f, x_max = -1e9f, y_min = 1e9f, y_max = -1e9f;
+    float w0 = f.vertices[base].pos[3], w_min = w0, w_max = w0;
     for (u32 i = base; i < base + count; ++i) {
-      const float* q = f.vertices[i].pos;
-      w_min = std::min(w_min, q[3]);
-      w_max = std::max(w_max, q[3]);
-      if (q[3] > 0.0f) {
-        x_min = std::min(x_min, q[0] / q[3]);
-        x_max = std::max(x_max, q[0] / q[3]);
-        y_min = std::min(y_min, q[1] / q[3]);
-        y_max = std::max(y_max, q[1] / q[3]);
-      }
+      const float w = f.vertices[i].pos[3];
+      w_min = std::min(w_min, w);
+      w_max = std::max(w_max, w);
     }
     draw_w_min = w_min;
-    screen_layer = w_max - w_min <= 1e-4f * std::max(1.0f, std::fabs(w_max)) && x_max - x_min > 1.6f && y_max - y_min > 1.6f;
+    // The extent (two divisions a vertex) only for draws at one depth.
+    if (w_max - w_min <= 1e-4f * std::max(1.0f, std::fabs(w_max))) {
+      float x_min = 1e9f, x_max = -1e9f, y_min = 1e9f, y_max = -1e9f;
+      for (u32 i = base; i < base + count; ++i) {
+        const float* q = f.vertices[i].pos;
+        if (q[3] > 0.0f) {
+          x_min = std::min(x_min, q[0] / q[3]);
+          x_max = std::max(x_max, q[0] / q[3]);
+          y_min = std::min(y_min, q[1] / q[3]);
+          y_max = std::max(y_max, q[1] / q[3]);
+        }
+      }
+      screen_layer = x_max - x_min > 1.6f && y_max - y_min > 1.6f;
+    }
   }
   float back[4] = {0, 0, 0, 0};
   if (xf_.perspective() && !screen_layer) {
