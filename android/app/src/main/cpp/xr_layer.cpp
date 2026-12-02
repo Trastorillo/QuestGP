@@ -84,7 +84,7 @@ struct Config {
   float world_scale = 1.0f;
   float stereo_depth = 1.0f;
   float camera_distance = 1.0f;
-  int mode = -1;  // xr.ini mode (0 flat, 1 3D, 2 immersive); -1: from `stereo`
+  int mode = -1;  // xr.ini mode (0 flat, 1 the 3D window, 2 immersive); -1: from `stereo`
   int draw_around = 1;
   int debug_depth = 0;
   bool enabled = true;
@@ -771,7 +771,7 @@ void update_pad(XrTime time) {
     if (right_click && !click_was) {
       g_view.mode = g_view.mode == 0 ? 1 : 0;
       view_changed_locked();
-      XRLOG("3D screen %s", g_view.mode ? "on" : "off");
+      XRLOG("3D window %s", g_view.mode ? "on" : "off");
     }
     static auto last_log = now;
     const bool log = now - last_log > std::chrono::milliseconds(500);
@@ -913,11 +913,55 @@ void locate_eyes(XrTime time) {
   if (!XR_SUCCEEDED(xrLocateViews(g_xr.session, &li, &vs, 2, &n, views)) || n != 2 ||
       !(vs.viewStateFlags & XR_VIEW_STATE_ORIENTATION_VALID_BIT))
     return;
+  // The 3D window (mode 1): the game seen through the giant screen's
+  // rectangle as through a window, each eye from where it is (an off-axis
+  // frustum through the rectangle, the picture's plane the window's). The
+  // layer's views keep the window's orientation, so the rectangle is each
+  // eye picture's whole and the game's 2D lies on it unchanged.
+  const OpengpXrView view = view_copy();
+  const bool window = view.mode == 1;
+  float cy = 0.0f, cz = 0.0f, hw = 0.0f, hh = 0.0f;
+  if (window) {
+    const float k = screen_scale(view);
+    cy = g_xr.config.screen_height * k;
+    cz = -view.screen_distance * k;
+    hw = 0.5f * view.screen_width * k;
+    hh = hw * kHeight / kWidth;
+  }
   EyePair pair;
   OpengpXrEyes eyes{};
+  if (window) {
+    for (int e = 0; e < 2; ++e) {
+      const XrVector3f p = views[e].pose.position;
+      const float ex = p.x, ey = p.y - cy, ez = p.z - cz;
+      if (ez < 0.05f) return;  // at or behind the window's plane
+      pair.pose[e].orientation = {0.0f, 0.0f, 0.0f, 1.0f};
+      pair.pose[e].position = p;
+      pair.fov[e].angleLeft = std::atan((-hw - ex) / ez);
+      pair.fov[e].angleRight = std::atan((hw - ex) / ez);
+      pair.fov[e].angleUp = std::atan((hh - ey) / ez);
+      pair.fov[e].angleDown = std::atan((-hh - ey) / ez);
+      // The window's space to clip (column-major): a point q hits the
+      // window's plane at e + (q - e) ez / (ez - q.z), so
+      //   x = (ez q.x - ex q.z) / hw, y = (ez q.y - ey q.z) / hh, w = ez - q.z
+      // (the depth is the shader's).
+      float* m = eyes.view_proj[e];
+      std::fill(m, m + 16, 0.0f);
+      m[0] = ez / hw;
+      m[8] = -ex / hw;
+      m[5] = ez / hh;
+      m[9] = -ey / hh;
+      m[10] = -0.5f;
+      m[14] = 0.5f * ez;
+      m[11] = -1.0f;
+      m[15] = ez;
+    }
+    eyes.window = 1;
+    eyes.window_half_width = hw;
+  }
   std::lock_guard lock(g_eyes_mutex);
   pair.tag = eyes.tag = ++g_eye_tag == 0 ? ++g_eye_tag : g_eye_tag;
-  for (int e = 0; e < 2; ++e) {
+  for (int e = 0; e < 2 && !window; ++e) {
     // The eye's whole field: the picture (4:3) is stretched over it (its
     // pixels a little taller than wide), nothing above or below is lost.
     const XrFovf fov = views[e].fov;

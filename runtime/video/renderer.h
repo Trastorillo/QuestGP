@@ -158,8 +158,16 @@ class Renderer {
   // room in metres), the game camera's view space scaled so that the kart
   // is `kart_metres` away; the 2D (orthographic) draws are left out. The
   // picture carries `tag` (the eyes' poses) to the sink.
-  void set_immersive(bool on, unsigned tag, const float (*view_proj)[16], float kart_metres) {
+  // The 3D window (`window`): the same with `view_proj` from the window's
+  // space (window_half_width wide each way), the game camera where the
+  // game's picture fills the window, the world scaled so that the scene's
+  // nearest is on the window's plane times `kart_metres` (the depth); the
+  // 2D stays, on the window.
+  void set_immersive(bool on, unsigned tag, const float (*view_proj)[16], float kart_metres, bool window = false,
+                     float window_half_width = 0.0f) {
     immersive_on_ = on;
+    xr_window_ = on && window;
+    window_half_width_ = window_half_width;
     immersive_tag_ = tag;
     if (view_proj) std::memcpy(immersive_vp_, view_proj, sizeof(immersive_vp_));
     immersive_kart_ = kart_metres;
@@ -255,6 +263,8 @@ class Renderer {
   unsigned immersive_tag_ = 0;
   float immersive_vp_[2][16] = {};
   float immersive_kart_ = 2.0f;
+  bool xr_window_ = false;         // the immersive path is the 3D window's
+  float window_half_width_ = 1.0f;
   bool immersive_frame_ = false;  // this frame is drawn immersive
   // Per command: whether it draws the picture (an XFB copy follows with no
   // texture copy-and-clear between), not a texture (the kart's shadow map):

@@ -657,9 +657,9 @@ void Menu::page_video(MenuModel& m) {
 
 void Menu::page_vr(MenuModel& m) {
   OpengpXrView& v = *m.vr;
-  static const std::vector<std::string> kModes = {"Pantalla plana", "Pantalla 3D", "Inmersivo (experimental)"};
+  static const std::vector<std::string> kModes = {"Pantalla plana", "Ventana 3D", "Inmersivo (experimental)"};
   int mode = std::clamp(v.mode, 0, 2);
-  if (w::row_choice({"Modo", "Inmersivo: dentro de la carrera, sin pantalla (experimental: sin HUD; puede marear)."}, &mode, kModes)) v.mode = mode;
+  if (w::row_choice({"Modo", "Ventana 3D: la carrera detr\xC3\xA1s de la pantalla como tras una ventana, cada ojo desde donde est\xC3\xA1. Inmersivo: dentro de la carrera, sin pantalla (experimental: sin HUD; puede marear)."}, &mode, kModes)) v.mode = mode;
   take_focus();
 
   static const std::vector<std::string> kAround = {"Como el juego", "Amplio (unos 155\xC2\xB0)", "Todo lo de delante (180\xC2\xB0)"};
@@ -685,9 +685,9 @@ void Menu::page_vr(MenuModel& m) {
 
   w::section("3D");
   float effect = v.effect * 1000.0f;
-  if (w::row_slider({"Efecto 3D", "Cu\xC3\xA1nta profundidad tiene la escena (separaci\xC3\xB3n de los ojos)."}, &effect, 0.0f, 35.0f, 1.0f, "%.0f"))
+  if (w::row_slider({"Efecto 3D", "Solo si la ventana no puede usarse (pantallas 2D): cu\xC3\xA1nta profundidad tiene la escena. En la ventana el 3D es el real."}, &effect, 0.0f, 35.0f, 1.0f, "%.0f"))
     v.effect = effect / 1000.0f;
-  w::row_slider({"Profundidad", "La escena m\xC3\xA1s al fondo, detr\xC3\xA1s de la pantalla. Grip derecho + stick izquierda/derecha."},
+  w::row_slider({"Profundidad", "La escena m\xC3\xA1s al fondo, detr\xC3\xA1s de la pantalla (1: lo m\xC3\xA1s cercano justo en la ventana; m\xC3\xA1s: todo m\xC3\xA1s lejos y m\xC3\xA1s grande). Grip derecho + stick izquierda/derecha."},
                 &v.depth, 0.5f, 5.0f, 0.1f, "%.1f");
 
   w::section("Pantalla");

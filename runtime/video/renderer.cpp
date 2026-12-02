@@ -765,7 +765,7 @@ void Renderer::end_pass() {
 }
 
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
-  if (immersive_frame_ && eye_ != 0 && (!d.perspective || d.screen_layer) && draw_to_picture_) return;  // the picture's 2D: not in the room
+  if (immersive_frame_ && !xr_window_ && eye_ != 0 && (!d.perspective || d.screen_layer) && draw_to_picture_) return;  // the picture's 2D: not in the room
   const gx::DrawState& s = f.states[d.state];
   const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && d.near_camera;
   gx::PipelineKey key = s.pipeline;
@@ -797,7 +797,7 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   // The immersive mode moves the picture's 3D draws to where the eye sees
   // them: a scissor the game set around an object where its camera saw it
   // would cut it where the player's head turns (the whole EFB instead).
-  if (immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_)
+  if (immersive_frame_ && !xr_window_ && eye_ != 0 && d.perspective && draw_to_picture_)
     scissor = {0, 0, static_cast<int>(efb_width_), static_cast<int>(efb_height_)};
   SDL_SetGPUScissor(pass_, &scissor);
   push_stereo(d);
@@ -836,13 +836,24 @@ void Renderer::push_stereo(const gx::DrawCmd& d) {
     const float kart = camera_focus_ + camera_back_;
     u[8] = 1.0f;
     u[9] = kart > 0.0f ? immersive_kart_ / kart : 0.01f;
+    // The 3D window: the game camera at D in front of the window, where the
+    // draw's frustum (its half width at depth 1: unproject.x) fills it, and
+    // the scene's nearest on the window's plane times the depth.
+    float window_d = 0.0f;
+    if (xr_window_) {
+      window_d = window_half_width_ / std::max(d.unproject[0], 1e-4f);
+      const float nearest = stereo_near_ + camera_back_;
+      u[9] = nearest > 0.0f ? window_d * immersive_kart_ / nearest : 0.01f;
+    }
     u[10] = d.depth[0];
     u[11] = d.depth[1];
     u[1] = d.near_camera ? 0.0f : 1.0f;  // far from the camera: the depth per vertex (tev.vert)
     std::memcpy(&u[12], d.unproject, sizeof(d.unproject));
     // The eye's projection x view, then the picture's rectangle in the EFB:
     // x' = sx x + ox w, y' = sy y + oy w (rows 0 and 1 from rows 0, 1 and 3).
-    const float* vp = immersive_vp_[eye_ > 0 ? 1 : 0];
+    float vp[16];
+    std::memcpy(vp, immersive_vp_[eye_ > 0 ? 1 : 0], sizeof(vp));
+    for (int r = 0; r < 4; ++r) vp[12 + r] += window_d * vp[8 + r];  // the window: translated by (0, 0, D)
     for (int c = 0; c < 4; ++c) {
       u[16 + c * 4 + 0] = immersive_rect_[0] * vp[c * 4 + 0] + immersive_rect_[2] * vp[c * 4 + 3];
       u[16 + c * 4 + 1] = immersive_rect_[1] * vp[c * 4 + 1] + immersive_rect_[3] * vp[c * 4 + 3];
@@ -1376,7 +1387,7 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   // distance; with the camera moved back (any mode), what lies between it
   // and where the game's camera is.
   float margin = 0.0f;
-  if (immersive_frame_ && camera_focus_ > 0.0f) {
+  if (immersive_frame_ && !xr_window_ && camera_focus_ > 0.0f) {
     const u32 around = gx::Frontend::g_cull_widen.load(std::memory_order_relaxed);
     margin = around >= 2 ? 1e7f : around == 1 ? 3.0f * (camera_focus_ + camera_back_) : 0.0f;
   }
@@ -1385,9 +1396,9 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   // The near cull: whatever "draw around" says, in immersive what is under
   // and just behind the camera (the bridge's planks) stays.
   float near_margin = margin;
-  if (immersive_frame_ && camera_focus_ > 0.0f) near_margin = std::max(near_margin, 2.0f * (camera_focus_ + camera_back_));
+  if (immersive_frame_ && !xr_window_ && camera_focus_ > 0.0f) near_margin = std::max(near_margin, 2.0f * (camera_focus_ + camera_back_));
   gx::Frontend::g_near_margin.store(std::min(near_margin, 1e6f), std::memory_order_relaxed);
-  gx::Frontend::g_keep_faces.store(immersive_frame_, std::memory_order_relaxed);
+  gx::Frontend::g_keep_faces.store(immersive_frame_ && !xr_window_, std::memory_order_relaxed);
   // The camera moved back so that what it looks at (the focus: the kart) is
   // `camera` times as far; the screen's plane where the kart then is, moved
   // so that the kart comes out to the world scale's distance (its disparity:

@@ -1036,9 +1036,14 @@ int run(const Game& game, int argc, char** argv) {
           renderer.set_debug_no_depth(now.debug_depth == 1);
           // Immersive: the latest eyes; the kart 1.6 m away at world scale 1.
           OpengpXrEyes eyes{};
-          const bool immersive = now.mode == 2 && opengp_xr_eyes(&eyes);
-          renderer.set_immersive(immersive, eyes.tag, immersive ? eyes.view_proj : nullptr, 1.6f * now.world_scale);
-          gx::Frontend::g_cull_widen.store(immersive ? static_cast<u32>(std::clamp(now.draw_around, 0, 2)) : 0u,
+          // The 3D window (mode 1): the same path, through the window, the
+          // scene's nearest on its plane times the depth.
+          const bool immersive = now.mode != 0 && opengp_xr_eyes(&eyes) && (eyes.window != 0) == (now.mode == 1);
+          const bool window = immersive && eyes.window != 0;
+          renderer.set_immersive(immersive, eyes.tag, immersive ? eyes.view_proj : nullptr,
+                                 window ? std::max(now.depth, 0.5f) : 1.6f * now.world_scale, window,
+                                 eyes.window_half_width);
+          gx::Frontend::g_cull_widen.store(immersive && !window ? static_cast<u32>(std::clamp(now.draw_around, 0, 2)) : 0u,
                                            std::memory_order_relaxed);
         }
       }

@@ -10,7 +10,7 @@
 extern "C" {
 
 struct OpengpXrView {
-  int mode;               // 0 flat screen, 1 3D screen, 2 immersive (not yet: as 1)
+  int mode;               // 0 flat screen, 1 the 3D window, 2 immersive
   float effect;           // the 3D effect: the eyes' separation at infinity (host NDC), 0..0.035
   float depth;            // the scene pushed back behind the screen (1: the kart on it), 0.5..5
   float world_scale;      // the kart's apparent size (1: as on the screen; 0.25: a quarter, a model)
@@ -25,11 +25,16 @@ struct OpengpXrView {
   float kart_disparity;   // the world scale as the kart's crossed disparity (host NDC)
 };
 
-// The immersive mode (mode 2): the eyes the next frame is drawn for.
+// The immersive mode (mode 2) and the 3D window (mode 1): the eyes the next
+// frame is drawn for.
 struct OpengpXrEyes {
   unsigned tag;           // names this pair of poses (the picture is shown with them)
   float view_proj[2][16]; // per eye: projection x view, the LOCAL space (metres) to clip
-                          // (column-major; +y up; depth 0..1)
+                          // (column-major; +y up; depth 0..1). The window: the window's
+                          // space (metres, its middle the origin, +z toward the player)
+                          // to clip, the window's rectangle the picture's (NDC -1..1).
+  int window;             // 1: the 3D window
+  float window_half_width;// its half width (metres)
 };
 
 // False without the headset layer.
