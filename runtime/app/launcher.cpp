@@ -310,6 +310,7 @@ Settings settings_to_save(const Settings& file, const Settings& start, const Set
   OPENGP_KEEP_CHANGE(internal_resolution);
   OPENGP_KEEP_CHANGE(xr_resolution);
   OPENGP_KEEP_CHANGE(xr_frame_skip);
+  OPENGP_KEEP_CHANGE(gpu_thread);
   OPENGP_KEEP_CHANGE(xr_dynamic_resolution);
   OPENGP_KEEP_CHANGE(vsync);
   OPENGP_KEEP_CHANGE(even_pacing);
@@ -866,6 +867,8 @@ int run(const Game& game, int argc, char** argv) {
 
     static video::FrameQueue queue;
     machine.gpu().set_output(&queue);
+    machine.gpu().set_threaded(settings.gpu_thread);
+    std::printf("  gx:     %s\n", settings.gpu_thread ? "own thread" : "game thread");
     watch_for_hangs();  // once: the loop below never ends, it quits or restarts
     std::thread([] {
       os::set_interactive_thread();
@@ -1279,10 +1282,16 @@ int run(const Game& game, int argc, char** argv) {
       // next frame is already waiting; this one is then not drawn (the game
       // goes on at its speed instead of waiting), unless the game reads the
       // EFB back in it. A few in a row at most, so the picture still moves.
-      static unsigned skipped_in_row = 0;
-      const bool skip = xr && settings.xr_frame_skip && frame->xfb && frame->readbacks.empty() && !shoot && !paced &&
-                        queue.pending() > 0 && skipped_in_row < 3;
+      // When even the lowest resolution is too much for the GPU (the game
+      // making all its 60 pictures a second), only one in draw_every is drawn,
+      // so the headset keeps its own frames (see dynamic resolution below).
+      static unsigned skipped_in_row = 0, draw_every = 1, since_drawn = 0;
+      const bool can_skip = xr && settings.xr_frame_skip && frame->xfb && frame->readbacks.empty() && !shoot && !paced;
+      const bool behind = can_skip && queue.pending() > 0 && skipped_in_row < 3;
+      const bool thin = can_skip && since_drawn + 1 < draw_every;
+      const bool skip = behind || thin;
       skipped_in_row = skip ? skipped_in_row + 1 : 0;
+      if (frame->xfb) since_drawn = skip ? since_drawn + 1 : 0;
       os::g_main_activity.set(skip ? "skipping a frame" : "drawing a frame");
       if (skip) renderer.skip(*frame);
       else renderer.render(*frame, shoot ? &shot : nullptr, !paced);
@@ -1308,8 +1317,8 @@ int run(const Game& game, int argc, char** argv) {
         static u64 drawn_ns = 0;
         static auto window_end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         ++frames;
-        if (skip) ++skipped;
-        else drawn_ns += render_ns;
+        if (behind) ++skipped;
+        if (!skip) drawn_ns += render_ns;
         if (std::chrono::steady_clock::now() >= window_end) {
           window_end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
           const unsigned drawn = frames - skipped;
@@ -1333,16 +1342,32 @@ int run(const Game& game, int argc, char** argv) {
           float next = xr_scale;
           ++since_up;
           if (since_up > 30) up_wait = 3;  // held for half a minute: quick again
+          const bool late = skipped * 10 > frames || ms > 15.0 || headset_late;
+          const bool well_in_time = skipped == 0 && ms < 10.5 && !headset_late;
+          const unsigned every = draw_every;
           if (settle) {
             --settle;
-          } else if ((skipped * 10 > frames || ms > 15.0 || headset_late) && xr_scale > floor) {
+          } else if (late && xr_scale > floor) {
             next = std::max(floor, xr_scale - 0.25f);
             if (since_up <= 6) up_wait = std::min(up_wait * 2, 60u);
             in_time = 0;
-          } else if (skipped == 0 && ms < 10.5 && !headset_late && xr_scale < top) {
-            if (++in_time >= up_wait) next = std::min(top, xr_scale + 0.25f), in_time = 0, since_up = 0;
+          } else if (late && draw_every < 3) {
+            ++draw_every;  // the lowest resolution too: fewer pictures drawn
+            if (since_up <= 6) up_wait = std::min(up_wait * 2, 60u);
+            in_time = 0;
+          } else if (well_in_time && (draw_every > 1 || xr_scale < top)) {
+            if (++in_time >= up_wait) {
+              if (draw_every > 1) --draw_every;  // all the pictures again before more resolution
+              else next = std::min(top, xr_scale + 0.25f);
+              in_time = 0, since_up = 0;
+            }
           } else {
             in_time = 0;
+          }
+          if (draw_every != every) {
+            settle = 1;
+            std::fprintf(stderr, "[video] drawing 1 of %u game pictures (%u of %u frames late, %.1f ms, headset %.0f fps; next step after %u s)\n",
+                         draw_every, skipped, frames, ms, static_cast<double>(headset_fps), up_wait);
           }
           if (next != xr_scale) settle = 1;
           if (next != xr_scale) {
@@ -1399,6 +1424,16 @@ int run(const Game& game, int argc, char** argv) {
                            "the renderer %.0f ms, EFB reads %.0f ms\n",
                            (d - l_draw) / 1e6 / s, (sn - l_state) / 1e6 / s, (tx - l_tex) / 1e6 / s, (xf - l_xf) / 1e6 / s,
                            (w - l_wait) / 1e6 / s, (rb - l_rb) / 1e6 / s);
+            {
+              // How many vertices took the fast path, and the layouts of the rest.
+              static unsigned long long l_vertices = 0, l_fast = 0;
+              const unsigned long long nv = st.vertices.load(), nf = st.fast_vertices.load();
+              if (nv > l_vertices)
+                std::fprintf(stderr, "[guest vertices] %.0f%% fast; others: %s\n",
+                             100.0 * static_cast<double>(nf - l_fast) / static_cast<double>(nv - l_vertices),
+                             machine.gpu().frontend().take_layout_report().c_str());
+              l_vertices = nv, l_fast = nf;
+            }
             l_draw = d, l_state = sn, l_tex = tx, l_xf = xf, l_wait = w, l_rb = rb;
           }
           // The busiest threads (CPU time of each over the interval): the

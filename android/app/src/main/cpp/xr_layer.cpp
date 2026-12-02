@@ -1792,11 +1792,25 @@ void locate_eyes(XrTime time) {
   g_now_eyes = pair;
 }
 
+// Where the headset frames' time goes (the 10 s log): waiting for the
+// frame, drawing the virtual room, ending the frame (ns, and the frames the
+// room was drawn in).
+std::atomic<unsigned long long> g_wait_frame_ns{0}, g_room_ns{0}, g_end_frame_ns{0};
+std::atomic<unsigned> g_room_frames{0};
+
+unsigned long long ns_since(std::chrono::steady_clock::time_point t0) {
+  return static_cast<unsigned long long>(
+      std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count());
+}
+
 void frame() {
   view_housekeeping();
   XrFrameWaitInfo wi{XR_TYPE_FRAME_WAIT_INFO};
   XrFrameState fs{XR_TYPE_FRAME_STATE};
-  if (!check(xrWaitFrame(g_xr.session, &wi, &fs), "xrWaitFrame")) return;
+  const auto wait_start = std::chrono::steady_clock::now();
+  const bool waited_ok = check(xrWaitFrame(g_xr.session, &wi, &fs), "xrWaitFrame");
+  g_wait_frame_ns += ns_since(wait_start);
+  if (!waited_ok) return;
   XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
   if (!XR_SUCCEEDED(xrBeginFrame(g_xr.session, &bi))) return;
 
@@ -1885,7 +1899,13 @@ void frame() {
   if (set_passthrough(around && view.backdrop == 0)) {
     room.layerHandle = g_xr.passthrough_layer;
     layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&room);
-  } else if (around && view.backdrop == 1 && room_render()) {
+  } else if (around && view.backdrop == 1 && [] {
+               const auto t0 = std::chrono::steady_clock::now();
+               const bool drawn = room_render();
+               g_room_ns += ns_since(t0);
+               g_room_frames += 1;
+               return drawn;
+             }()) {
     for (int e = 0; e < 2; ++e) {
       room_views[e].pose = g_room.views[e].pose;
       room_views[e].fov = g_room.views[e].fov;
@@ -1940,7 +1960,9 @@ void frame() {
   ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
   ei.layerCount = layer_count;
   ei.layers = layers;
+  const auto end_start = std::chrono::steady_clock::now();
   check(xrEndFrame(g_xr.session, &ei), "xrEndFrame");
+  g_end_frame_ns += ns_since(end_start);
 }
 
 JavaVM* g_vm = nullptr;
@@ -1969,6 +1991,12 @@ void run() {
       XRLOG("%.1f headset frames/s, %.1f game pictures/s; per picture: copy %.2f ms (render thread), upload %.2f ms",
             frames / s, pictures / s, pictures ? g_sink_ns.exchange(0) / 1e6 / pictures : 0.0,
             g_uploads.load() ? g_upload_ns.exchange(0) / 1e6 / g_uploads.exchange(0) : 0.0);
+      if (frames) {
+        const unsigned room = g_room_frames.exchange(0);
+        XRLOG("per headset frame: waiting %.2f ms, end %.2f ms; virtual room in %u of %u frames, %.2f ms each",
+              g_wait_frame_ns.exchange(0) / 1e6 / frames, g_end_frame_ns.exchange(0) / 1e6 / frames, room, frames,
+              room ? g_room_ns.exchange(0) / 1e6 / room : 0.0);
+      }
       frames = 0;
       last_in = in;
       last_log = now;

@@ -121,6 +121,7 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
   if (const auto xr = video["xr_resolution"].value<double>())
     s.xr_resolution = *xr <= 0.0 ? 0.0f : std::clamp(static_cast<float>(std::round(*xr * 2.0) / 2.0), 1.0f, 8.0f);
   s.xr_frame_skip = video["xr_frame_skip"].value_or(s.xr_frame_skip);
+  s.gpu_thread = video["gpu_thread"].value_or(s.gpu_thread);
   s.xr_dynamic_resolution = video["xr_dynamic_resolution"].value_or(s.xr_dynamic_resolution);
   s.vsync = video["vsync"].value_or(s.vsync);
   s.even_pacing = video["even_pacing"].value_or(s.even_pacing);
@@ -173,6 +174,11 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
          "# Meta Quest: frames the GPU is too late for are not drawn, so the game keeps its speed.\n"
          "xr_frame_skip = "
       << (s.xr_frame_skip ? "true" : "false")
+      << "\n"
+         "# The game's graphics commands are decoded and drawn on a thread of their own\n"
+         "# (false: on the game's, slower but as the console did it).\n"
+         "gpu_thread = "
+      << (s.gpu_thread ? "true" : "false")
       << "\n"
          "# Meta Quest: xr_resolution is the most; lower (to 1.5) while the GPU is too late.\n"
          "xr_dynamic_resolution = "

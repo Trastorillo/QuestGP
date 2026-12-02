@@ -28,6 +28,8 @@
 #include <memory>
 #include <span>
 #include <unordered_map>
+#include <mutex>
+#include <string>
 #include <vector>
 
 #include "gx/frame.h"
@@ -108,8 +110,12 @@ class Frontend {
   struct Stats {
     std::atomic<u64> draw_ns{0}, state_ns{0}, texture_ns{0}, transform_ns{0}, vertices{0};
     std::atomic<u64> wait_ns{0}, readback_ns{0}, readbacks{0};  // EFB reads that waited for the renderer
+    std::atomic<u64> fast_vertices{0};  // through the batched unlit path (XfUnit::transform_unlit)
   };
   const Stats& stats() const { return stats_; }
+  // The vertex layouts of the other vertices since the last call, the
+  // busiest first (for the log: which layouts are worth a fast path).
+  std::string take_layout_report();
 
  private:
   struct Viewport;  // viewport and scissor offset mapping for the current draw
@@ -175,6 +181,15 @@ class Frontend {
   // GX clip-space positions of the current draw (for culling).
   std::vector<std::array<float, 4>, UninitAllocator<std::array<float, 4>>> clip_;
   std::vector<u8> skip_;
+  // take_layout_report()'s counts: vertex descriptor, attribute table,
+  // whether the transform was unlit, vertices.
+  struct LayoutCount {
+    u32 lo, hi, a, b;
+    bool fast, unlit;
+    u64 vertices;
+  };
+  std::mutex layouts_mutex_;
+  std::vector<LayoutCount> layouts_;
 
   // State caching: rebuilt when registers change.
   bool state_dirty_ = true;

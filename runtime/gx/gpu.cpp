@@ -7,6 +7,10 @@
 
 #include <cstdio>
 
+#include "os/activity.h"
+#include "os/crash.h"
+#include "os/thread_priority.h"
+
 namespace gx {
 
 namespace {
@@ -53,6 +57,9 @@ constexpr u16 PE_TOKEN_CLEAR = 1u << 2;
 constexpr u16 PE_FINISH_CLEAR = 1u << 3;
 
 constexpr u32 kFifoPointerMask = 0x03FFFFE0;
+
+// FIFO bytes the game may get ahead of the GX thread by.
+constexpr std::size_t kMaxQueued = 128 * 1024;
 
 // Reads/writes the low or high half of a 32-bit register.
 u16 half(u32 reg, u32 offset) { return static_cast<u16>((offset & 2) ? reg >> 16 : reg); }
@@ -109,7 +116,81 @@ Gpu::Gpu(hw::Hardware& hw)
     : hw_(hw), frontend_(&Gpu::read_memory, this), decoder_(*this, &Gpu::read_display_list, this) {
   frontend_.set_ram(hw.ram(0, 0), hw.mem1_size());
 }
-Gpu::~Gpu() = default;
+Gpu::~Gpu() {
+  if (!worker_.joinable()) return;
+  {
+    std::lock_guard q(queue_mutex_);
+    stop_ = true;
+  }
+  work_cv_.notify_all();
+  // At exit the renderer may be gone with the thread waiting for it: let it be.
+  worker_.detach();
+}
+
+void Gpu::set_threaded(bool threaded) {
+  if (threaded == threaded_ || !threaded) return;  // once, before the machine runs
+  threaded_ = true;
+  worker_ = std::thread([this] { worker_main(); });
+}
+
+void Gpu::set_output(FrameOutput* output) {
+  if (threaded_) drain();
+  std::lock_guard f(frontend_mutex_);
+  frontend_.set_output(output);
+}
+
+u32 Gpu::efb_read(u32 address) {
+  if (threaded_) drain();
+  std::lock_guard f(frontend_mutex_);
+  return frontend_.efb_read(address, pe_regs_[0x08 / 2] & 3);
+}
+
+void Gpu::efb_write(u32 address, u32 value) {
+  if (threaded_) drain();
+  std::lock_guard f(frontend_mutex_);
+  frontend_.efb_write(address, value);
+}
+
+// ---- The GX thread ---------------------------------------------------------------------------
+
+void Gpu::worker_main() {
+  os::set_interactive_thread();
+  os::prepare_thread_for_crashes();
+  std::vector<u8> batch;
+  for (;;) {
+    {
+      std::unique_lock q(queue_mutex_);
+      busy_ = false;
+      idle_cv_.notify_all();
+      work_cv_.wait(q, [this] { return stop_ || !queue_.empty(); });
+      if (stop_) return;
+      batch.swap(queue_);  // queue_ keeps the old batch's room
+      busy_ = true;
+    }
+    idle_cv_.notify_all();  // room for the game's next bytes
+    frontend_.wait_for_output();
+    std::lock_guard f(frontend_mutex_);
+    consume(batch);
+    batch.clear();
+  }
+}
+
+void Gpu::consume(std::vector<u8>& bytes) {
+  if (pending_.empty()) {
+    const std::size_t used = decoder_.run(bytes);
+    pending_.assign(bytes.begin() + static_cast<std::ptrdiff_t>(used), bytes.end());
+    return;
+  }
+  pending_.insert(pending_.end(), bytes.begin(), bytes.end());
+  const std::size_t used = decoder_.run(pending_);
+  pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used));
+}
+
+void Gpu::drain() {
+  std::unique_lock q(queue_mutex_);
+  if (queue_.empty() && !busy_) return;
+  idle_cv_.wait(q, [this] { return queue_.empty() && !busy_; });
+}
 
 std::unique_ptr<hw::Device> Gpu::make_cp_device() { return std::make_unique<CpDevice>(hw_, *this); }
 std::unique_ptr<hw::Device> Gpu::make_pe_device() { return std::make_unique<PeDevice>(hw_, *this); }
@@ -192,8 +273,18 @@ void Gpu::cp_reg_write(u32 offset, u16 v) {
 
 void Gpu::on_gather_burst() {
   // Before taking the hardware's lock: while the game waits for the
-  // renderer, the machine's timers and other devices go on.
-  frontend_.wait_for_output();
+  // renderer (or the GX thread, which takes the lock to signal), the
+  // machine's timers and other devices go on.
+  if (threaded_) {
+    std::unique_lock q(queue_mutex_);
+    if (queue_.size() >= kMaxQueued) {
+      os::g_guest_wait.set("waiting for the GX thread");
+      idle_cv_.wait(q, [this] { return queue_.size() < kMaxQueued; });
+      os::g_guest_wait.set(nullptr);
+    }
+  } else {
+    frontend_.wait_for_output();
+  }
   std::lock_guard lock(hw_.mutex());
   if (cp_ctrl_ & CTRL_GP_LINK) {
     // Linked: the CPU is writing into the FIFO the GPU reads.
@@ -206,6 +297,7 @@ void Gpu::on_gather_burst() {
 void Gpu::run() {
   if (running_) return;
   running_ = true;
+  bool queued = false;
   while ((cp_ctrl_ & CTRL_GP_READ_ENABLE) && rw_distance_ >= 32) {
     if ((cp_ctrl_ & CTRL_BP_ENABLE) && rptr_ == breakpoint_) break;
     const u8* src = hw_.ram(rptr_, 32);
@@ -214,12 +306,20 @@ void Gpu::run() {
       rw_distance_ = 0;
       break;
     }
-    pending_.insert(pending_.end(), src, src + 32);
     rptr_ = rptr_ == end_ ? base_ : rptr_ + 32;
     rw_distance_ -= 32;
+    if (threaded_) {
+      // The GX thread decodes it: copied now, as the game may reuse the FIFO.
+      std::lock_guard q(queue_mutex_);
+      queue_.insert(queue_.end(), src, src + 32);
+      queued = true;
+      continue;
+    }
+    pending_.insert(pending_.end(), src, src + 32);
     const std::size_t used = decoder_.run(pending_);
     pending_.erase(pending_.begin(), pending_.begin() + static_cast<std::ptrdiff_t>(used));
   }
+  if (queued) work_cv_.notify_one();
   update_cp_interrupt();
   running_ = false;
 }
@@ -266,6 +366,8 @@ void Gpu::update_pe_interrupts() {
 }
 
 void Gpu::signal(bool finish, bool token_interrupt, u16 token) {
+  // On the GX thread the game may be reading these registers.
+  std::lock_guard lock(hw_.mutex());
   if (!finish) token_ = token;
   if (token_interrupt) token_signaled_ = true;
   if (finish) finish_signaled_ = true;
@@ -288,7 +390,7 @@ void Gpu::bp_write(u8 reg, u32 value) {
 }
 
 void Gpu::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices) {
-  // Only the thread running the game writes it: no locked add.
+  // Only the thread decoding writes it: no locked add.
   draws_.store(draws_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
   frontend_.draw(primitive, vat, count, vertices, decoder_.cp_regs());
 }

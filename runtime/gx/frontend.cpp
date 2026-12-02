@@ -902,6 +902,26 @@ u64 Frontend::memory_hash(const u8* data, u32 address, u32 size) {
 
 // ---- Draws ---------------------------------------------------------------------------------------
 
+std::string Frontend::take_layout_report() {
+  std::vector<LayoutCount> l;
+  {
+    const std::lock_guard lock(layouts_mutex_);
+    l.swap(layouts_);
+  }
+  std::sort(l.begin(), l.end(), [](const LayoutCount& x, const LayoutCount& y) { return x.vertices > y.vertices; });
+  u64 total = 0;
+  for (const LayoutCount& c : l) total += c.vertices;
+  std::string out;
+  char buf[160];
+  for (std::size_t i = 0; i < l.size() && i < 6; ++i) {
+    std::snprintf(buf, sizeof(buf), "%s%llu%% vcd %03X/%04X vat %08X %08X %s%s", i ? "; " : "",
+                  static_cast<unsigned long long>(total ? l[i].vertices * 100 / total : 0), l[i].lo, l[i].hi, l[i].a,
+                  l[i].b, l[i].unlit ? "unlit" : "lit", l[i].fast ? " (fast layout)" : "");
+    out += buf;
+  }
+  return out;
+}
+
 void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertices, const u32* cp) {
   if (!output_ || count == 0) return;
   DrawTimer timer(stats_);
@@ -933,7 +953,20 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   add(stats_.vertices, count);
   xf_.prepare();
   loader_.begin(mia, mib, input_);
-  if (loader_.fast() && xf_.unlit()) {
+  const bool fast_path = loader_.fast() && xf_.unlit();
+  if (fast_path) {
+    add(stats_.fast_vertices, count);
+  } else {
+    const std::lock_guard lock(layouts_mutex_);
+    const u32 lo = cp[0x50], hi = cp[0x60], a = cp[0x70 + vat], b = cp[0x80 + vat];
+    const bool fast = loader_.fast(), unlit = xf_.unlit();
+    auto it = std::find_if(layouts_.begin(), layouts_.end(), [&](const LayoutCount& l) {
+      return l.lo == lo && l.hi == hi && l.a == a && l.b == b && l.fast == fast && l.unlit == unlit;
+    });
+    if (it != layouts_.end()) it->vertices += count;
+    else if (layouts_.size() < 256) layouts_.push_back({lo, hi, a, b, fast, unlit, count});
+  }
+  if (fast_path) {
     // The busiest courses' usual draw (see XfUnit::transform_unlit).
     const XfUnit::UnlitDraw d = xf_.unlit_draw(input_.posmtx, input_.texmtx);
     float pos[3] = {input_.pos[0], input_.pos[1], input_.pos[2]}, st[2] = {0.0f, 0.0f};

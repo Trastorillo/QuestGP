@@ -13,7 +13,10 @@
 
 #include <array>
 #include <atomic>
+#include <condition_variable>
 #include <memory>
+#include <mutex>
+#include <thread>
 #include <vector>
 
 #include "gx/decoder.h"
@@ -37,12 +40,19 @@ class Gpu : public Sink {
   u64 frames() const { return copies_.load(std::memory_order_relaxed); }  // EFB copies
   u64 draws() const { return draws_.load(std::memory_order_relaxed); }
 
-  // CPU access to the EFB (0xC8000000-0xC8FFFFFF).
-  u32 efb_read(u32 address) { return frontend_.efb_read(address, pe_regs_[0x08 / 2] & 3); }
-  void efb_write(u32 address, u32 value) { frontend_.efb_write(address, value); }
+  // CPU access to the EFB (0xC8000000-0xC8FFFFFF). Called without the
+  // hardware's lock; with the GX thread, after it has drawn what came before.
+  u32 efb_read(u32 address);
+  void efb_write(u32 address, u32 value);
 
   // Where rendered frames go (nullptr: register state only, nothing drawn).
-  void set_output(FrameOutput* output) { frontend_.set_output(output); }
+  void set_output(FrameOutput* output);
+
+  // Decodes and draws the FIFO's commands on a thread of their own (as
+  // Dolphin's "dual core"), so the game's next commands overlap the drawing of
+  // the last ones. Set once, before the machine runs.
+  void set_threaded(bool threaded);
+  bool threaded() const { return threaded_; }
   Frontend& frontend() { return frontend_; }
 
   // Sink
@@ -68,6 +78,11 @@ class Gpu : public Sink {
   void update_pe_interrupts();
   void signal(bool finish, bool token_interrupt, u16 token);
 
+  // The GX thread
+  void worker_main();
+  void drain();               // waits until the GX thread has drawn all it was given
+  void consume(std::vector<u8>& bytes);  // decodes what it can, keeps the rest in pending_
+
   static std::span<const u8> read_display_list(void* context, u32 address, u32 size);
   static const u8* read_memory(void* context, u32 address, u32 size);
 
@@ -91,6 +106,17 @@ class Gpu : public Sink {
   bool token_signaled_ = false, finish_signaled_ = false;
 
   std::atomic<u64> copies_{0}, draws_{0};
+
+  // The GX thread: the game appends FIFO bytes to queue_ (under the hardware's
+  // lock, never waiting there); the thread takes them all at once.
+  bool threaded_ = false;
+  std::thread worker_;
+  std::mutex queue_mutex_;
+  std::condition_variable work_cv_;  // bytes queued, or stop
+  std::condition_variable idle_cv_;  // room in the queue, or all drawn
+  std::vector<u8> queue_;
+  bool busy_ = false, stop_ = false;
+  std::mutex frontend_mutex_;  // the frontend: the GX thread's batches, the EFB's accesses
 };
 
 }  // namespace gx

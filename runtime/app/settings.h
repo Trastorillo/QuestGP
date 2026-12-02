@@ -40,6 +40,7 @@ struct Settings {
   // Meta Quest: a frame the renderer is too late for is not drawn, so the game
   // keeps its speed (the headset shows the last picture, reprojected).
   bool xr_frame_skip = true;
+  bool gpu_thread = true;  // the GX commands are decoded and drawn on a thread of their own
   // Meta Quest: xr_resolution is the most; lower (to 1.5x) while the GPU is
   // too late for the game's frames, back up once it has time again.
   bool xr_dynamic_resolution = true;
