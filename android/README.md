@@ -10,9 +10,11 @@ headset next to the app.
 
 ## Building (Windows)
 
-The quick way: `tools\build-apk\compilar-apk.bat` checks (and offers to install) everything
-below, verifies your images by hash, builds the APK and leaves it in `salida\`. See
-[tools/build-apk/LEEME.md](../tools/build-apk/LEEME.md) (in Spanish). The steps it runs:
+The quick way: `tools\build-apk\compilar-apk.bat`. It needs nothing installed: it uses the JDK
+and SDK already on the PC or downloads portable ones (with llvm-mingw instead of Visual Studio
+for the host tools), verifies your images by hash, builds the APK and leaves it in `salida\`.
+See [tools/build-apk/LEEME.md](../tools/build-apk/LEEME.md) (in Spanish). The manual steps, for
+development:
 
 You need: Android Studio (SDK 35, NDK 29.0.14206865, CMake 3.31.6 from the SDK Manager), a JDK 21
 (Android Studio's), Python 3, and Visual Studio 2019 or later with the C++ tools (only its MSVC

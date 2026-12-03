@@ -1,27 +1,31 @@
-OpenGP Quest - compilador del APK para Windows
-==============================================
+OpenGP Quest - generador del APK para Windows
+=============================================
 
 Esta descarga no contiene nada de los juegos. Tu PC genera el APK para Meta Quest a partir de
 TUS imágenes de disco de Mario Kart Arcade GP y/o GP 2 (versión USA).
 
+No hace falta instalar nada antes: ni Android Studio, ni Visual Studio, ni Java, ni Python.
+Lo que haga falta se descarga solo la primera vez (unos 2 GB) en una carpeta propia
+(%LOCALAPPDATA%\OpenGP-Quest), sin tocar Windows.
+
 1. Descomprime el zip en una carpeta corta, por ejemplo C:\OpenGP-Quest
-   (las rutas largas fallan en Windows: nada de Escritorio\Descargas\subcarpeta\...).
+   (con rutas largas Windows falla: no lo dejes en Descargas\...\...).
 2. Copia tus imágenes (.iso o .gcm) a la carpeta ISO.
-3. Haz doble clic en COMPILAR-APK.bat.
-   - Comprueba lo que hace falta y se ofrece a instalar lo que no tengas:
-     Android Studio (su JDK y el Android SDK), el NDK y CMake de Android, y
-     Visual Studio Build Tools con C++.
-   - Comprueba que tus imágenes son las versiones admitidas.
-   - La primera compilación tarda un buen rato (genera y compila el código del juego) y
-     necesita internet y unos 15 GB libres.
-4. El APK queda en la carpeta "salida". Instálalo en el Quest (modo desarrollador) con
-   SideQuest o con:  adb install -r salida\OpenGP-Quest-<versión>-debug.apk
-   Abre la app una vez y copia tu imagen a Android/data/io.github.opengp.quest/files/ISO/
-   en el visor.
+   (Si no lo haces, el programa te abrirá una ventana para elegirlas.)
+3. Haz doble clic en COMPILAR-APK.bat y responde a las dos preguntas:
+   - si quieres descargar las herramientas (solo la primera vez);
+   - si aceptas las licencias del Android SDK de Google.
+   La primera vez tarda un rato (descargas y compilación). Hacen falta unos 12 GB libres.
+4. Al terminar se abre la carpeta "salida" con el APK. Si el Quest está conectado por USB
+   (con el modo desarrollador), te ofrece instalarlo directamente. Si no, instálalo con
+   SideQuest.
+5. En el Quest: abre OpenGP Quest una vez (Biblioteca > Orígenes desconocidos) y copia tu
+   imagen a Android/data/io.github.opengp.quest/files/ISO/ o a la carpeta Download del visor.
 
 El APK lleva dentro el juego recompilado: es para ti, no lo compartas.
 
-Instrucciones completas y opciones: tools\build-apk\LEEME.md
 Si Windows avisa de que el archivo viene de internet ("Windows protegió su PC"), pulsa
 "Más información" > "Ejecutar de todas formas", o antes: clic derecho en el zip >
 Propiedades > Desbloquear.
+
+Instrucciones completas y opciones: tools\build-apk\LEEME.md
