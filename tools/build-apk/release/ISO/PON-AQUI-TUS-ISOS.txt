@@ -1,0 +1,7 @@
+Copia aquí tus imágenes de disco (.iso o .gcm, sin comprimir):
+
+  Mario Kart Arcade GP (USA)    -> main.dol SHA-1 0e84df7cac27eab7d6dbb1892933ae3bf762f742
+  Mario Kart Arcade GP 2 (USA)  -> main.dol SHA-1 2969c177219dda71ad36b41575bede7ad4637f96
+
+Basta con una de las dos. El compilador comprueba la versión por el hash de su ejecutable.
+Las imágenes no se incluyen en esta descarga: tienes que aportar las tuyas.

@@ -29,6 +29,14 @@
 
 # Build output (recompiled code is derived from the game, so it lives here too)
 build/
+# The APKs tools/build-apk makes (they hold the recompiled games) and signing keys
+/salida/
+*.apk
+*.aab
+*.idsig
+*.so
+*.jks
+*.keystore
 out/
 generated/
 cmake-build-*/

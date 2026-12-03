@@ -5,6 +5,11 @@
 # The free replacement IPL fonts are the only binary files in the repository
 # (tools/check_game_data.py enforces that).
 *.bin binary
+*.jar binary
+
+# cmd.exe wants CRLF in batch files.
+*.bat text eol=crlf
+*.cmd text eol=crlf
 
 # The symbol maps are machine-written (decomp-toolkit, tools/*.py): collapse
 # their diffs in pull requests.

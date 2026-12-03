@@ -10,8 +10,9 @@ CI runs this on every push and pull request; run it yourself before committing:
 It checks every file `git ls-files` lists:
 - no disc images, executables or other game file types, and nothing in the
   folders that hold game data (ISO/, private/, orig/, user*/, build/ ...);
-- no binary files, except the free replacement fonts in thirdparty/gc-fonts and
-  the menu's typeface in thirdparty/fonts (M PLUS Rounded 1c, SIL OFL 1.1);
+- no binary files, except the free replacement fonts in thirdparty/gc-fonts,
+  the menu's typeface in thirdparty/fonts (M PLUS Rounded 1c, SIL OFL 1.1) and
+  Gradle's wrapper (android/gradle/wrapper, Apache 2.0);
 - no file over 1 MiB, except the symbol maps and vendored headers;
 - no file identical to a supported game's main.dol (its SHA-1 is in
   games/*/game.toml).
@@ -28,9 +29,14 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 GAME_TYPES = ("*.iso", "*.gcm", "*.dol", "*.rel", "*.img", "*.nand", "*.bin", "*.gdi", "*.chd",
               "*.rvz", "*.wbfs", "*.ciso", "*.gcz", "*.wia", "*.tgc", "*.elf", "*.exe", "*.dll",
               "*.so", "*.dylib", "*.a", "*.lib", "*.o", "*.obj", "*.zip", "*.7z", "*.rar", "*.wav",
-              "*.png", "*.jpg", "*.jpeg", "*.tpl", "*.bmp")
-GAME_FOLDERS = ("iso/*", "private/*", "orig/*", "user*/*", "build/*", "out/*", "generated/*", "gp2decomp/*", "ref/*")
-ALLOWED_BINARY = ("thirdparty/gc-fonts/*.bin", "thirdparty/fonts/*/*.ttf")
+              "*.png", "*.jpg", "*.jpeg", "*.tpl", "*.bmp",
+              # Android builds hold the recompiled games; signing keys are private
+              "*.apk", "*.aab", "*.jks", "*.keystore")
+GAME_FOLDERS = ("iso/*", "private/*", "orig/*", "user*/*", "build/*", "out/*", "generated/*", "gp2decomp/*", "ref/*",
+                "salida/*", "*/.cxx/*", "*/generated/*")
+# The free replacement fonts, the menu's typeface, and Gradle's wrapper (Apache 2.0, the
+# Android build's launcher: android/gradlew runs it).
+ALLOWED_BINARY = ("thirdparty/gc-fonts/*.bin", "thirdparty/fonts/*/*.ttf", "android/gradle/wrapper/gradle-wrapper.jar")
 ALLOWED_LARGE = ("games/*/config/symbols.txt", "thirdparty/*")
 MAX_SIZE = 1 << 20
 
