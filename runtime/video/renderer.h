@@ -318,8 +318,14 @@ class Renderer {
   bool draw_to_picture_ = true;
  public:
   void set_debug_no_depth(bool on) { debug_no_depth_ = on; }
+  // The immersive draws near the camera with their depth per pixel (off: per vertex, cheaper).
+  void set_pixel_depth(bool on) { pixel_depth_ = on; }
+  // The immersive eyes' culling by facing: 1 on, -1 the other sense, 0 off (xr.ini face_cull).
+  void set_face_cull(int mode) { face_cull_ = mode; }
  private:
   bool debug_no_depth_ = false;
+  bool pixel_depth_ = true;
+  int face_cull_ = 1;
   unsigned immersive_last_tag_ = 0;  // the last frame's, for redraw()
   // The XFB copy's rectangle in the EFB as an NDC transform (x, y scale,
   // x, y offset): the eyes' field is the picture's, not the EFB's.

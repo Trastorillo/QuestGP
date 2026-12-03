@@ -46,9 +46,11 @@ bool init(unsigned panel_width, unsigned panel_height);
 // `width` = panels x panel_width), the eyes' depth (half floats, both eyes
 // side by side, rows from the bottom, depth_width = 2 x an eye's) and the
 // eyes it was drawn for.
-void set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
+bool set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
                 unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu);
 bool has_source();
+// Pictures set_source could not take (every source still read) since the last call.
+unsigned take_busy();
 void drop_source();
 
 // Each headset frame: both eyes of the source drawn for `now` into the

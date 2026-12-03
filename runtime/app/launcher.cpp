@@ -1090,7 +1090,8 @@ int run(const Game& game, int argc, char** argv) {
             static auto next_cap = std::chrono::steady_clock::now();
             if (const auto t = std::chrono::steady_clock::now(); t >= next_cap) {
               next_cap = t + std::chrono::seconds(1);
-              float cap = 8.0f;
+              // Immersive: 2.25x at most (2.5x keeps the GPU from 30 pictures a second).
+              float cap = mode == 2 ? 2.25f : 8.0f;
               if (mode != 2 && now.screen_distance > 0.0f) {
                 const float degrees = 2.0f * std::atan(now.screen_width / (2.0f * now.screen_distance)) * 57.29578f;
                 const float pixels = std::min(degrees * 25.0f, static_cast<float>(xr_width));
@@ -1116,6 +1117,19 @@ int run(const Game& game, int argc, char** argv) {
           p.camera = now.camera;
           renderer.set_stereo(p);
           renderer.set_debug_no_depth(now.debug_depth == 1);
+          renderer.set_face_cull(now.face_cull);
+          {
+            // xr.ini debug_depth = 2: the depth per vertex; 3: per pixel and
+            // per vertex in turn, 15 s each (to compare what they cost).
+            static bool last_pixel_depth = true;
+            const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
+                std::chrono::steady_clock::now().time_since_epoch()).count();
+            const bool pixel_depth = now.debug_depth == 2 ? false : now.debug_depth == 3 ? (secs / 15) % 2 == 0 : true;
+            if (pixel_depth != last_pixel_depth)
+              std::fprintf(stderr, "[video] immersive depth per %s\n", pixel_depth ? "pixel" : "vertex");
+            last_pixel_depth = pixel_depth;
+            renderer.set_pixel_depth(pixel_depth);
+          }
           renderer.set_eye_depth(now.reprojection != 0 && now.mode != 0);
           // Immersive: the latest eyes; the kart 1.6 m away at world scale 1.
           OpengpXrEyes eyes{};
@@ -1282,16 +1296,25 @@ int run(const Game& game, int argc, char** argv) {
       // next frame is already waiting; this one is then not drawn (the game
       // goes on at its speed instead of waiting), unless the game reads the
       // EFB back in it. A few in a row at most, so the picture still moves.
-      // When even the lowest resolution is too much for the GPU (the game
-      // making all its 60 pictures a second), only one in draw_every is drawn,
-      // so the headset keeps its own frames (see dynamic resolution below).
-      static unsigned skipped_in_row = 0, draw_every = 1, since_drawn = 0;
-      const bool can_skip = xr && settings.xr_frame_skip && frame->xfb && frame->readbacks.empty() && !shoot && !paced;
+      // When the GPU cannot draw all the game's 60 pictures a second, only a
+      // part of them is drawn (spread evenly: 3 of 4, 1 of 2, 1 of 3), so the
+      // headset keeps its own frames (see dynamic resolution below).
+      static constexpr int kRateNum[] = {1, 3, 1, 1}, kRateDen[] = {1, 4, 2, 3};
+      static constexpr int kRateFps[] = {60, 45, 30, 20};
+      static constexpr int kRates = 4;
+      static int rate = 0, credit = 0;
+      static unsigned skipped_in_row = 0;
+      if (frame->xfb) credit = std::min(credit + kRateNum[rate], kRateNum[rate] + kRateDen[rate]);
+      // A frame the game waits on a readback of is drawn; the others' readbacks
+      // are answered by the last frame read (the game reads them a frame late anyway).
+      const bool urgent = std::any_of(frame->readbacks.begin(), frame->readbacks.end(),
+                                      [](const auto& r) { return r->urgent; });
+      const bool can_skip = xr && settings.xr_frame_skip && frame->xfb && !urgent && !shoot && !paced;
       const bool behind = can_skip && queue.pending() > 0 && skipped_in_row < 3;
-      const bool thin = can_skip && since_drawn + 1 < draw_every;
+      const bool thin = can_skip && credit < kRateDen[rate];
       const bool skip = behind || thin;
       skipped_in_row = skip ? skipped_in_row + 1 : 0;
-      if (frame->xfb) since_drawn = skip ? since_drawn + 1 : 0;
+      if (frame->xfb && !skip) credit = std::max(credit - kRateDen[rate], -kRateDen[rate]);
       os::g_main_activity.set(skip ? "skipping a frame" : "drawing a frame");
       if (skip) renderer.skip(*frame);
       else renderer.render(*frame, shoot ? &shot : nullptr, !paced);
@@ -1342,32 +1365,39 @@ int run(const Game& game, int argc, char** argv) {
           float next = xr_scale;
           ++since_up;
           if (since_up > 30) up_wait = 3;  // held for half a minute: quick again
-          const bool late = skipped * 10 > frames || ms > 15.0 || headset_late;
-          const bool well_in_time = skipped == 0 && ms < 10.5 && !headset_late;
-          const unsigned every = draw_every;
+          // A picture drawn less often has more time: 16.7 ms a game frame.
+          const double budget = static_cast<double>(kRateDen[rate]) / kRateNum[rate];
+          const bool late = skipped * 10 > frames || ms > 15.0 * budget || headset_late;
+          const bool well_in_time = skipped == 0 && ms < 10.5 * budget && !headset_late;
+          const int old_rate = rate;
+          // Sharpness first: too late, fewer pictures (to 30 a second) before
+          // a lower resolution; well in time, the chosen resolution again
+          // before more pictures (20 a second only below the lowest one).
           if (settle) {
             --settle;
+          } else if (late && (rate < 2 || (xr_scale <= floor && rate < kRates - 1))) {
+            ++rate;
+            if (since_up <= 6) up_wait = std::min(up_wait * 2, 60u);
+            in_time = 0;
           } else if (late && xr_scale > floor) {
             next = std::max(floor, xr_scale - 0.25f);
             if (since_up <= 6) up_wait = std::min(up_wait * 2, 60u);
             in_time = 0;
-          } else if (late && draw_every < 3) {
-            ++draw_every;  // the lowest resolution too: fewer pictures drawn
-            if (since_up <= 6) up_wait = std::min(up_wait * 2, 60u);
-            in_time = 0;
-          } else if (well_in_time && (draw_every > 1 || xr_scale < top)) {
+          } else if (well_in_time && (rate > 0 || xr_scale < top)) {
             if (++in_time >= up_wait) {
-              if (draw_every > 1) --draw_every;  // all the pictures again before more resolution
-              else next = std::min(top, xr_scale + 0.25f);
+              if (rate > 2) --rate;  // 30 a second again before more resolution
+              else if (xr_scale < top) next = std::min(top, xr_scale + 0.25f);
+              else --rate;
               in_time = 0, since_up = 0;
             }
           } else {
             in_time = 0;
           }
-          if (draw_every != every) {
+          if (rate != old_rate) {
             settle = 1;
-            std::fprintf(stderr, "[video] drawing 1 of %u game pictures (%u of %u frames late, %.1f ms, headset %.0f fps; next step after %u s)\n",
-                         draw_every, skipped, frames, ms, static_cast<double>(headset_fps), up_wait);
+            credit = 0;
+            std::fprintf(stderr, "[video] drawing %d game pictures a second (%u of %u frames late, %.1f ms, headset %.0f fps; next step after %u s)\n",
+                         kRateFps[rate], skipped, frames, ms, static_cast<double>(headset_fps), up_wait);
           }
           if (next != xr_scale) settle = 1;
           if (next != xr_scale) {

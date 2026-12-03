@@ -33,8 +33,14 @@ unsigned g_panel_w = 0, g_panel_h = 0;
 // The source's textures, a few in turn: a picture goes into one the GPU is
 // done with (one still read by the frames in flight would make the upload
 // wait for them, or the driver copy the 19 MB image, at every picture).
-constexpr int kSources = 3;
+// Each has a fence after the last frame that read it: a picture only goes
+// into one the GPU is done with (else it waits for the next picture), since
+// writing into one still read makes the GPU wait or the driver copy it, and
+// with 60 pictures a second the frames in flight then fall further behind.
+constexpr int kSources = 4;
 GLuint g_colors[kSources] = {}, g_depths[kSources] = {};
+GLsync g_fences[kSources] = {};
+unsigned g_busy = 0;  // pictures not taken: no source free
 unsigned g_depth_ws[kSources] = {}, g_depth_hs[kSources] = {};
 int g_source = 0;  // the one shown
 GLuint g_color = 0, g_depth = 0;  // g_source's
@@ -306,10 +312,24 @@ bool init(unsigned panel_width, unsigned panel_height) {
   return g_ok;
 }
 
-void set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
+bool set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
                 unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu) {
-  if (!g_ok || height != g_panel_h || width > 3 * g_panel_w || depth_width < 2) return;
-  const int s = (g_source + 1) % kSources;
+  if (!g_ok || height != g_panel_h || width > 3 * g_panel_w || depth_width < 2) return false;
+  int s = -1;
+  for (int i = 1; i < kSources && s < 0; ++i) {
+    const int c = (g_source + i) % kSources;
+    if (g_fences[c]) {
+      const GLenum r = glClientWaitSync(g_fences[c], 0, 0);
+      if (r != GL_ALREADY_SIGNALED && r != GL_CONDITION_SATISFIED) continue;
+      glDeleteSync(g_fences[c]);
+      g_fences[c] = nullptr;
+    }
+    s = c;
+  }
+  if (s < 0) {
+    ++g_busy;
+    return false;
+  }
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
   glBindTexture(GL_TEXTURE_2D, g_colors[s]);
   glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
@@ -338,6 +358,13 @@ void set_source(const unsigned char* rgba, unsigned width, unsigned height, cons
   g_drawn[1] = drawn[1];
   g_menu = menu;
   g_has = true;
+  return true;
+}
+
+unsigned take_busy() {
+  const unsigned n = g_busy;
+  g_busy = 0;
+  return n;
 }
 
 bool has_source() { return g_ok && g_has; }
@@ -415,6 +442,8 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
   const GLenum discard = GL_DEPTH_ATTACHMENT;
   glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (g_fences[g_source]) glDeleteSync(g_fences[g_source]);
+  g_fences[g_source] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 }
 
 }  // namespace reproj

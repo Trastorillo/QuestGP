@@ -118,6 +118,7 @@ class Frontend {
   std::string take_layout_report();
 
  private:
+  u8 gpu_cull_ = 0;  // assemble's: DrawCmd::cull of the draw being assembled
   struct Viewport;  // viewport and scissor offset mapping for the current draw
 
   Frame& frame();

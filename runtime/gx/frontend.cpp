@@ -340,7 +340,9 @@ u32 Frontend::efb_read(u32 address, u32 alpha_mode) {
       peeks.pending.push_back(request(false));
     }
     while (!peeks.pending.empty() && peeks.pending.front()->ready()) {
-      peeks.current = std::move(peeks.pending.front());
+      // One with no pixels (its frame was skipped or could not be drawn)
+      // leaves the last one read in place.
+      if (!peeks.pending.front()->pixels.empty()) peeks.current = std::move(peeks.pending.front());
       peeks.pending.pop_front();
     }
     if (!peeks.current) return 0;
@@ -1176,13 +1178,14 @@ void Frontend::draw(u8 primitive, u8 vat, u16 count, std::span<const u8> vertice
   if (!f.commands.empty() && f.commands.back().type == Command::Type::Draw) {
     DrawCmd& last = f.draws[f.commands.back().index];
     if (last.state == state && last.first_index + last.index_count == first && last.perspective == xf_.perspective() &&
-        std::memcmp(last.camera_back, back, sizeof(back)) == 0 && std::memcmp(last.unproject, unproject, sizeof(unproject)) == 0 && std::memcmp(last.depth, depth, sizeof(depth)) == 0 && last.screen_layer == screen_layer && last.near_camera == near_camera) {
+        std::memcmp(last.camera_back, back, sizeof(back)) == 0 && std::memcmp(last.unproject, unproject, sizeof(unproject)) == 0 && std::memcmp(last.depth, depth, sizeof(depth)) == 0 && last.screen_layer == screen_layer && last.near_camera == near_camera &&
+        last.cull == gpu_cull_) {
       last.index_count += added;
       return;
     }
   }
   f.draws.push_back({state, first, added, xf_.perspective(), {back[0], back[1], back[2], back[3]},
-                     {unproject[0], unproject[1], unproject[2], unproject[3]}, {depth[0], depth[1]}, screen_layer, near_camera});
+                     {unproject[0], unproject[1], unproject[2], unproject[3]}, {depth[0], depth[1]}, screen_layer, near_camera, gpu_cull_});
   f.commands.push_back({Command::Type::Draw, static_cast<u32>(f.draws.size() - 1)});
 }
 
@@ -1361,6 +1364,10 @@ void Frontend::assemble(u8 primitive, u32 base, u16 count, const Viewport& vp) {
   u32* out = f.indices.data() + first_index;
 
   const bool keep_faces = cull != 3 && xf_.perspective() && g_keep_faces.load(std::memory_order_relaxed);
+  // Kept on the CPU, culled by the GPU for each eye: GX "cull back" (1)
+  // removes what the test below calls front facing, counter-clockwise in NDC
+  // unless the viewport mirrors y.
+  gpu_cull_ = keep_faces && (cull == 1 || cull == 2) ? (((cull == 1) != flip) ? 1 : 2) : 0;
   auto tri = [&](u32 a, u32 b, u32 c) {
     if (skip_[a] || skip_[b] || skip_[c]) return;
     if (cull != 0 && !keep_faces) {

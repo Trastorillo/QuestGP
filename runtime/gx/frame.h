@@ -133,6 +133,10 @@ struct DrawCmd {
   // the immersive mode computes its depth per fragment (exact for large
   // triangles there); elsewhere per vertex is close enough and cheaper.
   bool near_camera = false;
+  // The immersive mode, which keeps both faces on the CPU (the game's camera
+  // is not the eye): the GX cull mode for the GPU to apply per eye. 1 removes
+  // the triangles counter-clockwise in NDC (+y up), 2 the clockwise ones.
+  u8 cull = 0;
   bool operator==(const DrawCmd&) const = default;
 };
 

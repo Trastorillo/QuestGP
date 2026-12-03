@@ -21,6 +21,7 @@ struct OpengpXrView {
   int draw_around;        // immersive: what the game draws around the player (0 as the game, 1 wide, 2 all)
   int debug_depth;        // diagnosis: 1 the immersive picture's 3D without the depth test (xr.ini debug_depth)
   int reprojection;       // the window and immersive: each headset frame drawn again for where the eyes are (1 on)
+  int face_cull;          // immersive: the eyes cull faces turned away (1; -1 the other sense, 0 off; xr.ini face_cull)
   int backdrop;           // around the screen and the window: 0 the room (passthrough), 1 a virtual room
                           // (the room's walls, floor and ceiling, tiled, the game's screens as posters), 2 dark
   // Derived, read only:

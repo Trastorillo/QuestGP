@@ -692,7 +692,12 @@ SDL_GPUGraphicsPipeline* Renderer::make_tev_pipeline(u32 k, SDL_GPUShader* fragm
   p.vertex_input_state = {&vb, 1, attrs, 11};
   p.primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST;
   p.rasterizer_state.fill_mode = SDL_GPU_FILLMODE_FILL;
-  p.rasterizer_state.cull_mode = SDL_GPU_CULLMODE_NONE;  // culled on the CPU
+  // Culled on the CPU, except the immersive eyes' (bits 23-24, DrawCmd::cull):
+  // 1 removes the counter-clockwise triangles, 2 the clockwise ones.
+  p.rasterizer_state.cull_mode = field(k, 23, 2) == 1   ? SDL_GPU_CULLMODE_FRONT
+                                 : field(k, 23, 2) == 2 ? SDL_GPU_CULLMODE_BACK
+                                                        : SDL_GPU_CULLMODE_NONE;
+  p.rasterizer_state.front_face = SDL_GPU_FRONTFACE_COUNTER_CLOCKWISE;
   p.rasterizer_state.enable_depth_clip = true;
   p.depth_stencil_state.enable_depth_test = field(k, 17, 1);
   p.depth_stencil_state.compare_op = static_cast<SDL_GPUCompareOp>(SDL_GPU_COMPAREOP_NEVER + field(k, 18, 3));
@@ -922,7 +927,7 @@ void Renderer::end_pass() {
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (immersive_frame_ && !xr_window_ && eye_ != 0 && (!d.perspective || d.screen_layer) && draw_to_picture_) return;  // the picture's 2D: not in the room
   const gx::DrawState& s = f.states[d.state];
-  const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && d.near_camera;
+  const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && d.near_camera && pixel_depth_;
   gx::PipelineKey key = s.pipeline;
   if (mrt_) key.bits |= 1u << 31;
   // Bit 29: the eye's depth written wherever the colour is, blended or not
@@ -930,12 +935,16 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (mrt_ && !(immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_)) key.bits |= 1u << 29;
   gx::PipelineKey memo_key = key;
   if (immersive_depth) key.bits |= 1u << 30;
+  // The eye's own culling by facing (xr.ini face_cull: 1, -1 the other sense, 0 off).
+  u32 eye_cull = immersive_frame_ && !xr_window_ && eye_ != 0 && d.perspective && draw_to_picture_ && face_cull_ != 0 ? d.cull : 0;
+  if (eye_cull && face_cull_ < 0) eye_cull = 3 - eye_cull;
+  key.bits |= eye_cull << 23;
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
-  if (specialise_ && !msl_ && d.state < spec_memo_.size() && !immersive_depth) {
+  if (specialise_ && !msl_ && d.state < spec_memo_.size() && !immersive_depth && !eye_cull) {
     SDL_GPUGraphicsPipeline*& memo = spec_memo_[d.state];
     if (memo == reinterpret_cast<SDL_GPUGraphicsPipeline*>(1)) memo = specialised(memo_key, f.uniforms[s.uniforms]);
     pipeline = memo;
-  } else if (specialise_ && !msl_ && immersive_depth) {
+  } else if (specialise_ && !msl_ && (immersive_depth || eye_cull)) {
     pipeline = specialised(key, f.uniforms[s.uniforms]);
   }
   if (!pipeline) pipeline = tev_pipeline(key);
@@ -1563,6 +1572,9 @@ void Renderer::mark_picture(const gx::Frame& f) {
 }
 
 void Renderer::skip(const gx::Frame& f) {
+  // Its readbacks (never urgent: those frames are drawn) go without pixels:
+  // the game's peeks keep the last ones read.
+  for (const auto& r : f.readbacks) r->complete();
   if (!resize_efb(f.efb_width)) return abandon(f, "could not resize the EFB");
   SDL_GPUCommandBuffer* cmd = SDL_AcquireGPUCommandBuffer(device_);
   if (!cmd) return abandon(f, "could not start a frame");

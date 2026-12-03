@@ -94,6 +94,7 @@ struct Config {
   int mode = -1;  // xr.ini mode (0 flat, 1 the 3D window, 2 immersive); -1: from `stereo`
   int draw_around = 1;
   int debug_depth = 0;
+  int face_cull = 1;
   int reprojection = 1;
   int backdrop = 0;  // 0 the room, 1 the virtual room, 2 dark (OpengpXrView::backdrop)
   bool cpu_boost = false;  // the CPU at its boost level (faster, hotter)
@@ -131,6 +132,7 @@ Config read_config(const std::string& path) {
     else if (key == "mode") c.mode = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "draw_around") c.draw_around = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "debug_depth") c.debug_depth = static_cast<int>(v);
+    else if (key == "face_cull") c.face_cull = std::clamp(static_cast<int>(v), -1, 1);
     else if (key == "reprojection") c.reprojection = v != 0.0f ? 1 : 0;
     else if (key == "backdrop") c.backdrop = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "cpu_boost") c.cpu_boost = v != 0.0f;
@@ -1646,8 +1648,11 @@ void upload_picture() {
       reproj::Eye drawn[2];
       for (int e = 0; e < 2; ++e) drawn[e] = {pair.pose[e], pair.fov[e], pair.plane[e]};
       const unsigned panels = 2u + (g_upload_menu ? 1u : 0u);
-      reproj::set_source(g_upload.data(), panels * kWidth, kHeight, g_depth_upload.data(), g_depth_w, g_depth_h, drawn,
-                         g_upload_menu);
+      // Every source still read by the frames in flight: this picture is
+      // left out (the one shown stays), not written over one of them.
+      if (!reproj::set_source(g_upload.data(), panels * kWidth, kHeight, g_depth_upload.data(), g_depth_w, g_depth_h,
+                              drawn, g_upload_menu))
+        return;
       g_xr.shown_stereo = true;
       g_xr.shown_menu = g_upload_menu;
       g_xr.shown_tag = g_upload_tag;
@@ -1988,9 +1993,10 @@ void run() {
       const double s = std::chrono::duration<double>(now - last_log).count();
       const unsigned in = g_frames_in.load();
       const unsigned pictures = in - last_in;
-      XRLOG("%.1f headset frames/s, %.1f game pictures/s; per picture: copy %.2f ms (render thread), upload %.2f ms",
+      XRLOG("%.1f headset frames/s, %.1f game pictures/s; per picture: copy %.2f ms (render thread), upload %.2f ms; "
+            "%u left out (the GPU still reading)",
             frames / s, pictures / s, pictures ? g_sink_ns.exchange(0) / 1e6 / pictures : 0.0,
-            g_uploads.load() ? g_upload_ns.exchange(0) / 1e6 / g_uploads.exchange(0) : 0.0);
+            g_uploads.load() ? g_upload_ns.exchange(0) / 1e6 / g_uploads.exchange(0) : 0.0, reproj::take_busy());
       if (frames) {
         const unsigned room = g_room_frames.exchange(0);
         XRLOG("per headset frame: waiting %.2f ms, end %.2f ms; virtual room in %u of %u frames, %.2f ms each",
@@ -2047,6 +2053,7 @@ extern "C" bool opengp_xr_start(void) {
     g_view.popout = c.stereo_popout;
     g_view.draw_around = c.draw_around;
     g_view.debug_depth = c.debug_depth;
+    g_view.face_cull = c.face_cull;
     g_view.reprojection = c.reprojection;
     g_view.backdrop = c.backdrop;
   }
