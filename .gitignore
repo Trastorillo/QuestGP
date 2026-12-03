@@ -69,3 +69,6 @@ __pycache__/
 .DS_Store
 Thumbs.db
 desktop.ini
+
+# Personal notes on the Quest port (kept local, not published)
+/PLAN-QUEST.md
