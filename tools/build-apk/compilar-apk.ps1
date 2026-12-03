@@ -437,7 +437,10 @@ if ($faltan.Count -gt 0) {
         $ErrorActionPreference = $anterior
     }
     Write-Host "   Descargando del Android SDK: $($faltan -join ', ') (el NDK tarda)..."
-    Invoke-Nativo { & $Sdkmanager --sdk_root="$Sdk" @faltan }
+    # sdkmanager es un .bat: para cmd.exe el ';' de "platforms;android-35" separa argumentos
+    # si no va entre comillas.
+    $paquetesEntreComillas = @($faltan | ForEach-Object { "`"$_`"" })
+    Invoke-Nativo { & $Sdkmanager --sdk_root="$Sdk" @paquetesEntreComillas }
     $faltan = @($paquetes.Keys | Where-Object { -not (Test-Path (Join-Path $Sdk $paquetes[$_])) })
     if ($faltan.Count -gt 0) { Stop-Error "No se pudieron instalar: $($faltan -join ', ')" }
 }
@@ -564,7 +567,8 @@ if (Test-Path $adb) {
     $visores = @(& $adb devices 2>$null | Select-Object -Skip 1 | Where-Object { $_ -match '\tdevice$' } | ForEach-Object { ($_ -split '\t')[0] })
     $ErrorActionPreference = $anterior
 }
-if ($visores.Count -gt 0 -and ($Instalar -or (Confirm-Usuario 'Hay un visor conectado por USB. ¿Instalo el APK ahora?'))) {
+# Con -SinPreguntas solo se instala si se pide con -Instalar.
+if ($visores.Count -gt 0 -and ($Instalar -or ((-not $SinPreguntas) -and (Confirm-Usuario 'Hay un visor conectado por USB. ¿Instalo el APK ahora?')))) {
     Write-Paso 'Instalando en el visor'
     Invoke-Nativo { & $adb -s $visores[0] install -r $final }
     if ($LASTEXITCODE -ne 0) { Write-Aviso 'No se pudo instalar. ¿Está el visor desbloqueado y la depuración USB autorizada?' }
