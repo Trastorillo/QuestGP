@@ -18,7 +18,7 @@
 
 extern "C" bool opengp_xr_active(unsigned* width, unsigned* height);
 extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu,
-                                unsigned tag);
+                                unsigned tag, unsigned used_width, unsigned used_height);
 
 namespace {
 
@@ -58,7 +58,7 @@ void draw(int selected, const std::vector<std::string>& titles, const std::vecto
                   on ? ui::rgb(255, 230, 200) : ui::rgb(190, 195, 210));
   }
   c.text(w / 2.0f, h - 120.0f, ui::kFontSmall, "Stick: elegir     A o gatillo derecho: jugar", ui::rgb(200, 205, 220), 1);
-  opengp_xr_frame(reinterpret_cast<const unsigned char*>(c.px.data()), w, h, false, false, 0);
+  opengp_xr_frame(reinterpret_cast<const unsigned char*>(c.px.data()), w, h, false, false, 0, w, h);
 }
 
 }  // namespace

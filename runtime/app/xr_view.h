@@ -24,6 +24,9 @@ struct OpengpXrView {
   int face_cull;          // immersive: the eyes cull faces turned away (1; -1 the other sense, 0 off; xr.ini face_cull)
   int backdrop;           // around the screen and the window: 0 the room (passthrough), 1 a virtual room
                           // (the room's walls, floor and ceiling, tiled, the game's screens as posters), 2 dark
+  int diorama;            // immersive: the world as a model in a bubble on a table in front (1 on)
+  float diorama_reach;    // the model: the bubble's radius in the world, in the kart's distances to the camera (1..30)
+  float diorama_x, diorama_y, diorama_z;  // the model: its bubble's centre in the room (metres, from where the view was recentred)
   // Derived, read only:
   float popout;           // how far in front of the screen things may come (of `effect`)
   float kart_disparity;   // the world scale as the kart's crossed disparity (host NDC)

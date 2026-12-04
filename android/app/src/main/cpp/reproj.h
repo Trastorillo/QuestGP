@@ -45,9 +45,12 @@ bool init(unsigned panel_width, unsigned panel_height);
 // (both eyes, then the menu if any; rows from the bottom, RGBA8 sRGB,
 // `width` = panels x panel_width), the eyes' depth (half floats, both eyes
 // side by side, rows from the bottom, depth_width = 2 x an eye's) and the
-// eyes it was drawn for.
+// eyes it was drawn for. used_width x used_height: the part of each eye's
+// panel the picture fills, from its bottom left (0: the whole panel); the
+// eyes are drawn again at that size, into the same part of the target.
 bool set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
-                unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu);
+                unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu,
+                unsigned used_width = 0, unsigned used_height = 0);
 bool has_source();
 // Pictures set_source could not take (every source still read) since the last call.
 unsigned take_busy();
@@ -55,6 +58,8 @@ void drop_source();
 
 // Each headset frame: both eyes of the source drawn for `now` into the
 // swapchain image `target` (the eyes' panels; the menu's copied as it is).
-void render(GLuint target, unsigned target_width, unsigned target_height, const Eye now[2]);
+// cutout: what the picture did not draw (its depth 0) left transparent, the
+// colour premultiplied (the immersive model: the room shows around it).
+void render(GLuint target, unsigned target_width, unsigned target_height, const Eye now[2], bool cutout = false);
 
 }  // namespace reproj

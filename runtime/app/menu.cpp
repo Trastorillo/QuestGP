@@ -674,6 +674,15 @@ void Menu::page_vr(MenuModel& m) {
                     &around, kAround))
     v.draw_around = around;
 
+  bool diorama = v.diorama != 0;
+  if (w::row_toggle({"Maqueta", "Inmersivo: la carrera en peque\xC3\xB1o dentro de una burbuja, sobre una mesa delante de ti; lo de fuera se recorta. Fuera de la burbuja, el fondo elegido (necesita la reproyecci\xC3\xB3n). Los dos grips: separar o juntar las manos cambia el tama\xC3\xB1o de la burbuja."},
+                    &diorama))
+    v.diorama = diorama ? 1 : 0;
+  if (v.diorama) {
+    w::row_slider({"Lo que cabe en la maqueta", "El radio de la burbuja en el mundo, en distancias de la c\xC3\xA1mara al kart. Con los dos grips apretados: stick izquierdo arriba/abajo. Separar o juntar las manos agranda o encoge la burbuja."},
+                  &v.diorama_reach, 1.0f, 30.0f, 0.5f, "%.1f");
+  }
+
   bool reprojection = v.reprojection != 0;
   if (w::row_toggle({"Reproyecci\xC3\xB3n", "Ventana e inmersivo: cada refresco de las gafas se vuelve a dibujar para donde est\xC3\xA1n tus ojos, con la profundidad de la imagen. M\xC3\xA1s fluido aunque el juego vaya a menos de 60."},
                     &reprojection))
@@ -704,8 +713,8 @@ void Menu::page_vr(MenuModel& m) {
   w::row_slider({"Distancia de la c\xC3\xA1mara", "La c\xC3\xA1mara del juego m\xC3\xA1s lejos del kart: el kart m\xC3\xA1s peque\xC3\xB1o y m\xC3\xA1s pista a la vista."},
                 &v.camera, 1.0f, 3.0f, 0.05f, "%.2f\xC3\x97");
   float scale = v.world_scale * 100.0f;
-  if (w::row_slider({"Escala del mundo", "El tama\xC3\xB1o aparente del mundo: menos acerca y achica la pantalla (todo sigue detr\xC3\xA1s de ella), como una maqueta. En inmersivo, el mundo entero. Grip derecho + stick arriba/abajo."},
-                    &scale, 25.0f, 100.0f, 5.0f, "%.0f %%"))
+  if (w::row_slider({"Escala del mundo", "El tama\xC3\xB1o aparente del mundo: menos acerca y achica la pantalla (todo sigue detr\xC3\xA1s de ella), como una maqueta. En inmersivo, el mundo entero, y hasta 400 %: m\xC3\xA1s grande que en la pantalla. Grip derecho + stick arriba/abajo."},
+                    &scale, 25.0f, 400.0f, 5.0f, "%.0f %%"))
     v.world_scale = scale / 100.0f;
 
   w::section("3D");

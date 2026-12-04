@@ -84,6 +84,9 @@ class Frontend {
   // drawn: what passes beside and under the camera (the renderer sets it,
   // from the kart's distance).
   static inline std::atomic<float> g_cull_margin{0.0f};
+  // The immersive model: instead, the frustums hug this sphere (the camera's
+  // view space, +y up, -z ahead; x y z radius; radius 0: none).
+  static inline std::atomic<float> g_cull_sphere[4] = {};
   // The draw manager's near cull opened by this much (immersive: always).
   static inline std::atomic<float> g_near_margin{0.0f};
   // The immersive mode: perspective triangles are not culled by their facing

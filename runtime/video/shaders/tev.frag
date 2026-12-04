@@ -33,6 +33,7 @@ layout(location = 12) flat in float v_eyez;
 // game's near plane keeps its order in [0, 1/64).
 layout(location = 10) in vec3 v_view;
 layout(location = 11) flat in vec3 v_depthfn;
+layout(location = 14) flat in vec4 v_bubble;
 float frag_depth() {
   float r = max(length(v_view), 1e-4);
   const float kNearBand = 1.0 / 64.0;
@@ -407,6 +408,21 @@ bool alpha_compare(int a, int b, uint mode) {
 
 void main() {
   out_eyez = vec4(v_eyez * gl_FragCoord.w, 0.0, 0.0, 0.0);
+#ifdef IMMERSIVE_DEPTH
+  // The immersive model (Renderer::set_diorama): outside its bubble only the
+  // ground (what faces up, the track) as a flat outline, behind everything
+  // else (its depth the farthest), marked for the headset (the eye's depth
+  // negative: drawn translucent, reproj.cpp); the rest not at all. No
+  // texturing: costs next to nothing.
+  vec3 facing = cross(dFdx(v_view), dFdy(v_view));
+  if (v_bubble.w > 0.0 && length(v_view - v_bubble.xyz) > v_bubble.w) {
+    if (abs(normalize(facing).y) < 0.75) discard;
+    out_color = vec4(0.55, 0.85, 1.0, 1.0);
+    out_eyez = vec4(-v_eyez * gl_FragCoord.w, 0.0, 0.0, 0.0);
+    gl_FragDepth = 0.99999;
+    return;
+  }
+#endif
   uint genmode = misc_genmode();
   uint num_stages = bitfieldExtract(genmode, 10, 4);  // stages - 1
   uint num_texgens = bitfieldExtract(genmode, 0, 4);
@@ -634,6 +650,11 @@ void main() {
   // The value from the uniform: the specialised constant only says it's on.
   out_color.a = dst_alpha != 0u ? float(bitfieldExtract(misc2.x, 0, 8)) / 255.0 : float(result.a) / 255.0;
 #ifdef IMMERSIVE_DEPTH
-  gl_FragDepth = frag_depth();
+  // The model is seen from anywhere around it: what hides what is the eye's
+  // (its distance, gl_FragCoord.w the inverse, over 8 m), the game's depth
+  // only a little of it (what it draws on top of something, its decals, still
+  // on top).
+  gl_FragDepth = v_bubble.w > 0.0 ? clamp(1.0 / (8.0 * gl_FragCoord.w), 0.0, 1.0) * 0.997 + 0.002 * frag_depth()
+                                  : frag_depth();
 #endif
 }

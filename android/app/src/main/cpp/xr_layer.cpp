@@ -96,6 +96,9 @@ struct Config {
   int debug_depth = 0;
   int face_cull = 1;
   int reprojection = 1;
+  int diorama = 0;   // OpengpXrView::diorama
+  float diorama_reach = 3.0f;
+  float diorama_x = 0.0f, diorama_y = -0.35f, diorama_z = -0.7f;
   int backdrop = 0;  // 0 the room, 1 the virtual room, 2 dark (OpengpXrView::backdrop)
   bool cpu_boost = false;  // the CPU at its boost level (faster, hotter)
   bool enabled = true;
@@ -127,7 +130,7 @@ Config read_config(const std::string& path) {
     else if (key == "stereo") c.stereo = v != 0.0f;
     else if (key == "stereo_strength") c.stereo_strength = std::clamp(v, 0.0f, 0.035f);
     else if (key == "stereo_popout") c.stereo_popout = std::clamp(v, 0.0f, 1.0f);
-    else if (key == "world_scale" && v > 0) c.world_scale = std::clamp(v, 0.25f, 1.0f);
+    else if (key == "world_scale" && v > 0) c.world_scale = std::clamp(v, 0.25f, 4.0f);
     else if (key == "camera_distance" && v > 0) c.camera_distance = std::clamp(v, 1.0f, 3.0f);
     else if (key == "mode") c.mode = std::clamp(static_cast<int>(v), 0, 2);
     else if (key == "draw_around") c.draw_around = std::clamp(static_cast<int>(v), 0, 2);
@@ -135,6 +138,11 @@ Config read_config(const std::string& path) {
     else if (key == "face_cull") c.face_cull = std::clamp(static_cast<int>(v), -1, 1);
     else if (key == "reprojection") c.reprojection = v != 0.0f ? 1 : 0;
     else if (key == "backdrop") c.backdrop = std::clamp(static_cast<int>(v), 0, 2);
+    else if (key == "diorama") c.diorama = v != 0 ? 1 : 0;
+    else if (key == "diorama_reach" && v > 0) c.diorama_reach = std::clamp(v, 1.0f, 30.0f);
+    else if (key == "diorama_x") c.diorama_x = std::clamp(v, -5.0f, 5.0f);
+    else if (key == "diorama_y") c.diorama_y = std::clamp(v, -5.0f, 5.0f);
+    else if (key == "diorama_z") c.diorama_z = std::clamp(v, -5.0f, 5.0f);
     else if (key == "cpu_boost") c.cpu_boost = v != 0.0f;
     else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
@@ -149,6 +157,9 @@ bool g_ready_new = false;
 bool g_ready_stereo = false, g_upload_stereo = false;  // which hold both eyes
 bool g_ready_menu = false, g_upload_menu = false;      // and the menu's panel
 unsigned g_ready_tag = 0, g_upload_tag = 0;            // and the immersive picture's eyes
+// The part of each eye's panel the picture fills, from its bottom left
+// (the immersive eyes at the size they were drawn; else the whole panel).
+unsigned g_ready_used[2] = {}, g_upload_used[2] = {};
 // The eyes' depth (opengp_xr_depth), rows from the bottom, with its tag.
 std::vector<uint16_t> g_depth_write, g_depth_ready, g_depth_upload;
 unsigned g_depth_write_tag = 0, g_depth_ready_tag = 0, g_depth_upload_tag = 0;
@@ -302,6 +313,7 @@ struct Xr {
   bool shown_stereo = false;    // and it holds both eyes
   bool shown_menu = false;      // and the menu's panel
   unsigned shown_tag = 0;       // an immersive picture's eyes
+  unsigned shown_used[2] = {};  // the eyes' part of their panels (0: whole)
   XrSessionState state = XR_SESSION_STATE_UNKNOWN;
   bool running = false, exiting = false;
 
@@ -1260,6 +1272,11 @@ void save_view(const OpengpXrView& v) {
   put("draw_around", static_cast<float>(v.draw_around), "%.0f");
   put("reprojection", static_cast<float>(v.reprojection), "%.0f");
   put("backdrop", static_cast<float>(v.backdrop), "%.0f");
+  put("diorama", static_cast<float>(v.diorama), "%.0f");
+  put("diorama_reach", v.diorama_reach, "%.2f");
+  put("diorama_x", v.diorama_x, "%.3f");
+  put("diorama_y", v.diorama_y, "%.3f");
+  put("diorama_z", v.diorama_z, "%.3f");
   save_xr_values(values);
   XRLOG("view saved: 3D %d, effect %.4f, depth %.2f, world scale %.2f, camera %.2f, screen %.2f m at %.2f m, %.0f Hz",
         v.mode, v.effect, v.depth, v.world_scale, v.camera, v.screen_width, v.screen_distance, v.refresh);
@@ -1304,6 +1321,10 @@ void poll_events() {
           view_housekeeping(true);  // what changed is kept
           xrEndSession(g_xr.session);
           g_xr.running = false;
+          // The system put the app away (Quit in its menu, or Home): the game
+          // quits as from its own menu (saved). Left running, Horizon OS could
+          // bring it back to the front a moment later instead of closing it.
+          g_xr.exiting = true;
         } else if (s.state == XR_SESSION_STATE_EXITING || s.state == XR_SESSION_STATE_LOSS_PENDING) {
           g_xr.running = false;
           g_xr.exiting = true;
@@ -1451,7 +1472,11 @@ void update_pad(XrTime time) {
   // immersive mode (no screen); the game gets neither pedal meanwhile.
   const bool both_triggers = get_float(g_xr.trigger, 0) > 0.6f && get_float(g_xr.trigger, 1) > 0.6f;
   const bool on_track = g_on_track.load();
-  const bool grab = both_grips && !g_menu_open.load() &&
+  // The immersive model: both grips hold the bubble (hands apart: bigger;
+  // together: smaller) and, held, the left stick changes how much of the
+  // world fits in it (up: more); no wheel meanwhile.
+  const bool bubble_grab = both_grips && !g_menu_open.load() && shown_mode(view_copy()) == 2 && view_copy().diorama != 0;
+  const bool grab = both_grips && !g_menu_open.load() && !bubble_grab &&
                     (!on_track || ((grabbing || both_triggers) && shown_mode(view_copy()) != 2));
   if (grab) {
     const XrVector3f l = g_xr.hands[0].grip.position, r = g_xr.hands[1].grip.position;
@@ -1490,10 +1515,55 @@ void update_pad(XrTime time) {
     XRLOG("screen let go: %.2f m wide at %.2f m, %.2f m up, %.2f m right", v.screen_width, v.screen_distance,
           g_xr.config.screen_height, g_xr.config.screen_x);
   }
+  static bool bubble_held = false;
+  static float bubble_hands = 0.0f, bubble_scale = 1.0f;
+  static XrVector3f bubble_mid{}, bubble_centre{};
+  static auto bubble_time = std::chrono::steady_clock::now();
+  if (bubble_grab) {
+    const XrVector3f l = g_xr.hands[0].grip.position, r = g_xr.hands[1].grip.position;
+    const float hands = std::sqrt((r.x - l.x) * (r.x - l.x) + (r.y - l.y) * (r.y - l.y) + (r.z - l.z) * (r.z - l.z));
+    const XrVector3f mid{(l.x + r.x) * 0.5f, (l.y + r.y) * 0.5f, (l.z + r.z) * 0.5f};
+    const auto t = std::chrono::steady_clock::now();
+    const float bdt = std::min(0.1f, std::chrono::duration<float>(t - bubble_time).count());
+    bubble_time = t;
+    std::lock_guard lock(g_view_mutex);
+    if (!bubble_held) {
+      bubble_held = true;
+      bubble_hands = std::max(hands, 0.05f);
+      bubble_scale = g_view.world_scale;
+      bubble_mid = mid;
+      bubble_centre = {g_view.diorama_x, g_view.diorama_y, g_view.diorama_z};
+      XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
+      hi.action = g_xr.haptic;
+      XrHapticVibration v{XR_TYPE_HAPTIC_VIBRATION};
+      v.amplitude = 0.5f;
+      v.duration = 40'000'000;
+      v.frequency = XR_FREQUENCY_UNSPECIFIED;
+      for (const Hand& h : g_xr.hands) {
+        hi.subactionPath = h.path;
+        xrApplyHapticFeedback(g_xr.session, &hi, reinterpret_cast<XrHapticBaseHeader*>(&v));
+      }
+      XRLOG("model grabbed");
+    }
+    g_view.world_scale = std::clamp(bubble_scale * hands / bubble_hands, 0.25f, 4.0f);
+    // ... and moves with them, wherever they take it.
+    g_view.diorama_x = std::clamp(bubble_centre.x + mid.x - bubble_mid.x, -5.0f, 5.0f);
+    g_view.diorama_y = std::clamp(bubble_centre.y + mid.y - bubble_mid.y, -5.0f, 5.0f);
+    g_view.diorama_z = std::clamp(bubble_centre.z + mid.z - bubble_mid.z, -5.0f, 5.0f);
+    if (std::fabs(left.y) > 0.3f)
+      g_view.diorama_reach = std::clamp(g_view.diorama_reach * std::exp(left.y * 0.8f * bdt), 1.0f, 30.0f);
+    view_changed_locked();
+    steer = 0.0f;
+  } else if (bubble_held) {
+    bubble_held = false;
+    const OpengpXrView v = view_copy();
+    XRLOG("model let go: the bubble %.2f m (radius) at %.2f %.2f %.2f, %.1f karts' distances of world in it",
+          0.35f * v.world_scale, v.diorama_x, v.diorama_y, v.diorama_z, v.diorama_reach);
+  }
   // Both grips held (on the track): the hands hold a wheel. The line from the
   // left hand to the right one tilting down to the right turns right.
   static bool wheel_logged = false;
-  if (both_grips && !grab) {
+  if (both_grips && !grab && !bubble_grab) {
     const XrVector3f l = g_xr.hands[0].grip.position, r = g_xr.hands[1].grip.position;
     const float dx = r.x - l.x, dz = r.z - l.z, dy = r.y - l.y;
     const float across = std::sqrt(dx * dx + dz * dz);
@@ -1508,7 +1578,7 @@ void update_pad(XrTime time) {
   }
 
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTX, axis(steer));
-  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY, axis(-left.y));
+  SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_LEFTY, axis(bubble_grab ? 0.0f : -left.y));
   // (the right stick with the right grip alone is the 3D screen's: below)
   const bool grip_stick = get_float(g_xr.squeeze, 1) > 0.6f && get_float(g_xr.squeeze, 0) < 0.6f;
   SDL_SetJoystickVirtualAxis(g_pad, SDL_GAMEPAD_AXIS_RIGHTX, axis(grip_stick ? 0.0f : right.x));
@@ -1564,7 +1634,9 @@ void update_pad(XrTime time) {
       if (log) XRLOG("3D depth %.2f", g_view.depth);
     } else if (std::fabs(right.y) > 0.3f) {
       // Up: the world bigger (the kart as on the screen); down: a model.
-      g_view.world_scale = std::clamp(g_view.world_scale * std::exp(right.y * 0.8f * dt), 0.25f, 1.0f);
+      // (above 1 only in the immersive mode: the screen modes stop at 1)
+      g_view.world_scale = std::clamp(g_view.world_scale * std::exp(right.y * 0.8f * dt), 0.25f,
+                                      shown_mode(g_view) == 2 ? 4.0f : std::max(1.0f, g_view.world_scale));
       tick(right.y * 0.8f * dt);
       view_changed_locked();
       if (log) {
@@ -1624,6 +1696,7 @@ void upload_picture() {
     std::swap(g_ready_stereo, g_upload_stereo);
     std::swap(g_ready_menu, g_upload_menu);
     std::swap(g_ready_tag, g_upload_tag);
+    std::swap(g_ready_used, g_upload_used);
     if (g_depth_ready_tag && g_depth_ready_tag == g_upload_tag) {
       std::swap(g_depth_ready, g_depth_upload);
       g_depth_upload_tag = g_depth_ready_tag;
@@ -1651,8 +1724,10 @@ void upload_picture() {
       // Every source still read by the frames in flight: this picture is
       // left out (the one shown stays), not written over one of them.
       if (!reproj::set_source(g_upload.data(), panels * kWidth, kHeight, g_depth_upload.data(), g_depth_w, g_depth_h,
-                              drawn, g_upload_menu))
+                              drawn, g_upload_menu, g_upload_used[0], g_upload_used[1]))
         return;
+      g_xr.shown_used[0] = g_upload_used[0];
+      g_xr.shown_used[1] = g_upload_used[1];
       g_xr.shown_stereo = true;
       g_xr.shown_menu = g_upload_menu;
       g_xr.shown_tag = g_upload_tag;
@@ -1686,6 +1761,8 @@ void upload_picture() {
   XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
   if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) {
     g_xr.image_released = true;
+    g_xr.shown_used[0] = g_upload_used[0];
+    g_xr.shown_used[1] = g_upload_used[1];
     g_xr.shown_stereo = g_upload_stereo;
     g_xr.shown_menu = g_upload_menu;
     g_xr.shown_tag = g_upload_tag;
@@ -1831,6 +1908,9 @@ void frame() {
   const OpengpXrView view = view_copy();
   // The reprojection: both eyes drawn again for this frame's eyes.
   bool reprojected = false;
+  // The immersive model: around its bubble the room (passthrough or the
+  // virtual one) shows; with the reprojection only (it has the depth).
+  const bool cutout = view.diorama != 0 && shown_mode(view) == 2 && g_now_eyes.plane[0] == 0.0f;
   if (fs.shouldRender && reproj::has_source() && view.reprojection && g_now_eyes.tag &&
       (g_now_eyes.plane[0] > 0.0f) == (g_shown_eyes.plane[0] > 0.0f)) {
     uint32_t index = 0;
@@ -1846,7 +1926,7 @@ void frame() {
       if (waited == XR_SUCCESS) {
         reproj::Eye now[2];
         for (int e = 0; e < 2; ++e) now[e] = {g_now_eyes.pose[e], g_now_eyes.fov[e], g_now_eyes.plane[e]};
-        reproj::render(g_xr.images[index].image, 3 * kWidth, kHeight, now);
+        reproj::render(g_xr.images[index].image, 3 * kWidth, kHeight, now, cutout);
         glFlush();
         XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
         if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) {
@@ -1865,6 +1945,13 @@ void frame() {
   sharpen.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
                        XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
   const void* const settings = g_xr.has_layer_settings ? &sharpen : nullptr;
+  // The eyes (as GalaxyQuest's Super Resolution): their picture at the size
+  // it was drawn, never larger than the display's, so the compositor only
+  // scales it up: its sharpening alone (the super sampling is for pictures
+  // scaled down).
+  XrCompositionLayerSettingsFB eye_sharpen{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
+  eye_sharpen.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SHARPENING_BIT_FB;
+  const void* const eye_settings = g_xr.has_layer_settings ? &eye_sharpen : nullptr;
   // The immersive mode: the picture with the eyes it was drawn for.
   XrCompositionLayerProjection projection{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   XrCompositionLayerProjectionView pviews[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
@@ -1880,10 +1967,13 @@ void frame() {
         pviews[e].pose = pair.pose[e];
         pviews[e].fov = pair.fov[e];
         pviews[e].subImage.swapchain = g_xr.swapchain;
+        const unsigned uw = g_xr.shown_used[0], uh = g_xr.shown_used[1];
+        const bool part = uw >= 64 && uh >= 64 && uw <= kWidth && uh <= kHeight;
         pviews[e].subImage.imageRect = {{static_cast<int32_t>(e * kWidth), 0},
-                                        {static_cast<int32_t>(kWidth), static_cast<int32_t>(kHeight)}};
+                                        {static_cast<int32_t>(part ? uw : kWidth),
+                                         static_cast<int32_t>(part ? uh : kHeight)}};
       }
-      projection.next = settings;
+      projection.next = eye_settings;
       projection.space = g_xr.local;
       projection.viewCount = 2;
       projection.views = pviews;
@@ -1892,7 +1982,9 @@ void frame() {
   // Not the immersive mode (the screen, the 3D window, the menus): the room
   // around the screen, or a track (dark until one is painted), or dark;
   // beneath everything.
-  const bool around = fs.shouldRender && (!immersive || window_eyes);
+  const bool model = immersive && !window_eyes && reprojected && cutout;
+  if (model) projection.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+  const bool around = fs.shouldRender && (!immersive || window_eyes || model);
   XrCompositionLayerPassthroughFB room{XR_TYPE_COMPOSITION_LAYER_PASSTHROUGH_FB};
   XrCompositionLayerProjection virtual_room{XR_TYPE_COMPOSITION_LAYER_PROJECTION};
   XrCompositionLayerProjectionView room_views[2] = {{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},
@@ -2056,6 +2148,11 @@ extern "C" bool opengp_xr_start(void) {
     g_view.face_cull = c.face_cull;
     g_view.reprojection = c.reprojection;
     g_view.backdrop = c.backdrop;
+    g_view.diorama = c.diorama;
+    g_view.diorama_reach = c.diorama_reach;
+    g_view.diorama_x = c.diorama_x;
+    g_view.diorama_y = c.diorama_y;
+    g_view.diorama_z = c.diorama_z;
   }
   g_write.assign(bytes, 0);
   g_ready.assign(bytes, 0);
@@ -2092,11 +2189,16 @@ extern "C" void opengp_xr_set_view(const OpengpXrView* v) {
   n.mode = std::clamp(n.mode, 0, 2);
   n.effect = std::clamp(n.effect, 0.0f, 0.035f);
   n.depth = std::clamp(n.depth, 0.5f, 5.0f);
-  n.world_scale = std::clamp(n.world_scale, 0.25f, 1.0f);
+  n.world_scale = std::clamp(n.world_scale, 0.25f, 4.0f);
   n.camera = std::clamp(n.camera, 1.0f, 3.0f);
   n.draw_around = std::clamp(n.draw_around, 0, 2);
   n.reprojection = n.reprojection ? 1 : 0;
   n.backdrop = std::clamp(n.backdrop, 0, 2);
+  n.diorama = n.diorama != 0 ? 1 : 0;
+  n.diorama_reach = std::clamp(n.diorama_reach, 1.0f, 30.0f);
+  n.diorama_x = std::clamp(n.diorama_x, -5.0f, 5.0f);
+  n.diorama_y = std::clamp(n.diorama_y, -5.0f, 5.0f);
+  n.diorama_z = std::clamp(n.diorama_z, -5.0f, 5.0f);
   n.screen_width = std::clamp(n.screen_width, 0.5f, 30.0f);
   n.screen_distance = std::clamp(n.screen_distance, 0.5f, 50.0f);
   n.popout = g_view.popout;
@@ -2167,7 +2269,7 @@ extern "C" void opengp_xr_depth(const unsigned short* depth, unsigned width, uns
 // rows from the top, turned over for GL (row 0 at the bottom).
 // Stereo: both eyes side by side (width = 2 x the eye's).
 extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu,
-                                unsigned tag) {
+                                unsigned tag, unsigned used_width, unsigned used_height) {
   const auto t0 = std::chrono::steady_clock::now();
   if (width != ((stereo ? 2 : 1) + (menu ? 1 : 0)) * kWidth || height != kHeight) return;
   const std::size_t row = std::size_t{width} * 4;
@@ -2179,6 +2281,8 @@ extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsig
     g_ready_stereo = stereo;
     g_ready_menu = menu;
     g_ready_tag = tag;
+    g_ready_used[0] = used_width;
+    g_ready_used[1] = used_height;
     if (tag && g_depth_write_tag == tag && g_depth_write.size() == g_depth_ready.size()) {
       std::swap(g_depth_write, g_depth_ready);
       g_depth_ready_tag = tag;

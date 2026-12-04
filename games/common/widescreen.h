@@ -60,6 +60,7 @@ struct Frustum {
   gekko::u32 addr;
   float d[4];     // the planes' distances as built
   float sign[4];  // which side is inside
+  float ahead;    // the frustum's space: straight ahead is +z (1) or -z (-1)
   float n[4][3];  // the normals: still these, or the memory is something else now (left alone)
 };
 inline std::vector<Frustum>& frustums() {
@@ -94,6 +95,7 @@ inline void frustum_built(gekko::u32 addr, gekko::u8* base) {
     ahead_neg += std::fabs(in_neg) > std::fabs(in_pos) ? 1 : -1;
   }
   const float z = ahead_neg >= 0 ? -1000.0f : 1000.0f;
+  f.ahead = z > 0.0f ? 1.0f : -1.0f;
   for (int i = 0; i < 4; ++i) {
     const gekko::u32 pl = addr + 16u * static_cast<gekko::u32>(i);
     f.d[i] = frustum_rd(base, pl + 12);
@@ -115,21 +117,41 @@ inline void frustum_built(gekko::u32 addr, gekko::u8* base) {
 
 // Every frame (the games' GXCopyDisp): the remembered frustums moved out by
 // the current margin, from their own distances.
+// The immersive model (gx::Frontend::g_cull_sphere): each plane instead
+// where it touches the sphere that holds all that can show (its normal kept),
+// so that only what lies inside or near it is drawn, whatever the side.
 inline void frustums_update(gekko::u8* base) {
   const float margin = gx::Frontend::g_cull_margin.load(std::memory_order_relaxed);
-  static float applied = 0.0f;
-  if (margin == applied) return;
+  float sphere[4];
+  for (int i = 0; i < 4; ++i) sphere[i] = gx::Frontend::g_cull_sphere[i].load(std::memory_order_relaxed);
+  if (!(sphere[3] > 0.0f)) sphere[0] = sphere[1] = sphere[2] = sphere[3] = 0.0f;
+  // Across, the sphere's centre is taken as on the axis (its radius grown by
+  // the offset): the frustums' x and y may run either way; ahead, as found.
+  const float radius = sphere[3] > 0.0f ? sphere[3] + std::fabs(sphere[0]) + std::fabs(sphere[1]) : 0.0f;
+  static float applied = 0.0f, applied_sphere[4] = {};
+  if (margin == applied && std::memcmp(sphere, applied_sphere, sizeof sphere) == 0) return;
   for (const Frustum& f : frustums()) {
     bool same = true;
     for (int i = 0; i < 4 && same; ++i)
       for (int k = 0; k < 3; ++k)
         same = same && frustum_rd(base, f.addr + 16u * static_cast<gekko::u32>(i) + 4u * static_cast<gekko::u32>(k)) == f.n[i][k];
     if (!same) continue;
-    for (int i = 0; i < 4; ++i) frustum_wr(base, f.addr + 16u * static_cast<gekko::u32>(i) + 12, f.d[i] + f.sign[i] * margin);
+    for (int i = 0; i < 4; ++i) {
+      float d = f.d[i] + f.sign[i] * margin;
+      if (radius > 0.0f) {
+        // n.c + d = sign r: the sphere just inside (c's z as the frustum's).
+        const float cz = -sphere[2] * f.ahead;
+        d = f.sign[i] * radius - f.n[i][2] * cz;
+      }
+      frustum_wr(base, f.addr + 16u * static_cast<gekko::u32>(i) + 12, d);
+    }
   }
   if ((margin > 0.0f) != (applied > 0.0f))
     std::fprintf(stderr, "[vr] culling margin %.1f on %zu frustums\n", margin, frustums().size());
+  if ((sphere[3] > 0.0f) != (applied_sphere[3] > 0.0f))
+    std::fprintf(stderr, "[vr] culling to the model's sphere (%.1f) %s\n", sphere[3], sphere[3] > 0.0f ? "on" : "off");
   applied = margin;
+  std::memcpy(applied_sphere, sphere, sizeof sphere);
 }
 
 // The draw manager's near cull (clDrawMan_AddSorted and its two variants,

@@ -927,7 +927,9 @@ void Renderer::end_pass() {
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (immersive_frame_ && !xr_window_ && eye_ != 0 && (!d.perspective || d.screen_layer) && draw_to_picture_) return;  // the picture's 2D: not in the room
   const gx::DrawState& s = f.states[d.state];
-  const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ && d.near_camera && pixel_depth_;
+  // (the model: all of them, its bubble is decided per pixel)
+  const bool immersive_depth = immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_ &&
+                               ((d.near_camera && pixel_depth_) || (diorama_size_ > 0.0f && !xr_window_));
   gx::PipelineKey key = s.pipeline;
   if (mrt_) key.bits |= 1u << 31;
   // Bit 29: the eye's depth written wherever the colour is, blended or not
@@ -936,7 +938,11 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   gx::PipelineKey memo_key = key;
   if (immersive_depth) key.bits |= 1u << 30;
   // The eye's own culling by facing (xr.ini face_cull: 1, -1 the other sense, 0 off).
-  u32 eye_cull = immersive_frame_ && !xr_window_ && eye_ != 0 && d.perspective && draw_to_picture_ && face_cull_ != 0 ? d.cull : 0;
+  // (not in the model: it is seen from every side, all its faces stay)
+  u32 eye_cull = immersive_frame_ && !xr_window_ && eye_ != 0 && d.perspective && draw_to_picture_ && face_cull_ != 0 &&
+                         diorama_size_ <= 0.0f
+                     ? d.cull
+                     : 0;
   if (eye_cull && face_cull_ < 0) eye_cull = 3 - eye_cull;
   key.bits |= eye_cull << 23;
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
@@ -993,7 +999,7 @@ void Renderer::push_stereo(const gx::DrawCmd& d) {
   const bool immersive = immersive_frame_ && eye_ != 0 && d.perspective && picture;
   const bool on = !immersive && eye_ != 0 && d.perspective && picture && stereo_plane_ > 0.0f;
   const bool camera = d.perspective && picture && camera_back_ != 0.0f;
-  float u[32] = {on ? 0.5f * static_cast<float>(eye_) * stereo_.strength : 0.0f,
+  float u[40] = {on ? 0.5f * static_cast<float>(eye_) * stereo_.strength : 0.0f,
                       on ? stereo_plane_ : 0.0f,
                       on ? 1.0f : 0.0f,
                       on ? stereo_cap_ : 0.0f,
@@ -1023,6 +1029,32 @@ void Renderer::push_stereo(const gx::DrawCmd& d) {
     float vp[16];
     std::memcpy(vp, immersive_vp_[eye_ > 0 ? 1 : 0], sizeof(vp));
     for (int r = 0; r < 4; ++r) vp[12 + r] += window_d * vp[8 + r];  // the window: translated by (0, 0, D)
+    // The model: the kart's surroundings (a sphere around it, of a few karts'
+    // distances) shrunk into a bubble on a table in front of the player,
+    // what lies outside clipped (tev.vert). v -> k v + (C - k F): F the kart
+    // in the game camera's space, C the bubble's centre in the room.
+    if (!xr_window_ && diorama_size_ > 0.0f && kart > 0.0f) {
+      // Centred on the kart (the game draws around and behind its camera
+      // too then: the cull margin, begin_frame).
+      const float radius = diorama_reach_ * kart;
+      const float k = diorama_size_ / radius;
+      const float f[3] = {0.0f, 0.0f, -kart};
+      const float* c = diorama_centre_;
+      for (int i = 0; i < 3; ++i) {
+        const float t = c[i] - k * f[i];
+        for (int r = 0; r < 4; ++r) vp[12 + r] += t * vp[i * 4 + r];
+      }
+      for (int i = 0; i < 12; ++i) vp[i] *= k;
+      u[9] = 1.0f;
+      u[32] = f[0];
+      u[33] = f[1];
+      u[34] = f[2];
+      u[35] = radius;
+      // The player (the room's origin) in the game camera's space, and the
+      // outline's 2 m there.
+      for (int i = 0; i < 3; ++i) u[36 + i] = f[i] - c[i] / k;
+      u[39] = 2.0f / k;
+    }
     for (int c = 0; c < 4; ++c) {
       u[16 + c * 4 + 0] = immersive_rect_[0] * vp[c * 4 + 0] + immersive_rect_[2] * vp[c * 4 + 3];
       u[16 + c * 4 + 1] = immersive_rect_[1] * vp[c * 4 + 1] + immersive_rect_[3] * vp[c * 4 + 3];
@@ -1170,7 +1202,22 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
       if (w > h * aspect) w = h * aspect;
       else h = w / aspect;
     }
-    SDL_GPUViewport vp{(static_cast<float>(sw) - w) / 2, (static_cast<float>(sh) - h) / 2, w, h, 0, 1};
+    float x0 = (static_cast<float>(sw) - w) / 2, y0 = (static_cast<float>(sh) - h) / 2;
+    // The headset's immersive eyes: the picture at the size it was drawn, in
+    // the panel's bottom left (its imageRect); the compositor scales it to
+    // the display once, with its sharpening, instead of bilinear here first.
+    if (xr_sink_ && immersive_frame_ && eye != 0 && !xr_window_ && xfb->width >= 64 && xfb->height >= 64 &&
+        xfb->width <= sw && xfb->height <= sh) {
+      w = static_cast<float>(xfb->width);
+      h = static_cast<float>(xfb->height);
+      x0 = 0;
+      y0 = static_cast<float>(sh) - h;
+    }
+    if (xr_sink_ && eye >= 0) {
+      xr_used_w_frame_ = static_cast<u32>(w);
+      xr_used_h_frame_ = static_cast<u32>(h);
+    }
+    SDL_GPUViewport vp{x0, y0, w, h, 0, 1};
     SDL_SetGPUViewport(pass, &vp);
     SDL_BindGPUGraphicsPipeline(pass, present_pipeline_);
     SDL_GPUTextureSamplerBinding src{xfb->texture, linear_};
@@ -1246,6 +1293,9 @@ void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
   slot.stereo = xr_stereo_frame_;
   slot.menu = xr_menu_frame_;
   slot.tag = xr_tag_frame_;
+  slot.used_w = xr_used_w_frame_ ? xr_used_w_frame_ : xr_width_;
+  slot.used_h = xr_used_h_frame_ ? xr_used_h_frame_ : xr_height_;
+  xr_used_w_frame_ = xr_used_h_frame_ = 0;
   slot.serial = ++xr_serial_;
   xr_recorded_ = xr_next_;
   xr_next_ = (xr_next_ + 1) % kXrSlots;
@@ -1277,7 +1327,8 @@ void Renderer::xr_deliver(bool wait_all) {
   }
   if (const void* p = SDL_MapGPUTransferBuffer(device_, newest->transfer, false)) {
     const u32 panels = (newest->stereo ? 2 : 1) + (newest->menu ? 1 : 0);
-    xr_sink_(static_cast<const u8*>(p), panels * xr_width_, xr_height_, newest->stereo, newest->menu, newest->tag);
+    xr_sink_(static_cast<const u8*>(p), panels * xr_width_, xr_height_, newest->stereo, newest->menu, newest->tag,
+             newest->used_w, newest->used_h);
     SDL_UnmapGPUTransferBuffer(device_, newest->transfer);
   }
 }
@@ -1692,6 +1743,34 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
     margin = around >= 2 ? 1e7f : around == 1 ? 3.0f * (camera_focus_ + camera_back_) : 0.0f;
   }
   else if (camera_back_ > 0.0f) margin = 1.5f * camera_back_;
+  // The model: all of its bubble (around the kart), whatever the side.
+  if (immersive_frame_ && !xr_window_ && camera_focus_ > 0.0f && diorama_size_ > 0.0f) {
+    // ... and the outline's 2 m around the player (push_stereo's sizes).
+    // Rather: the games' frustums made to hug the sphere that holds both
+    // (all that can show; games/common/widescreen.h), the camera's view
+    // space (+y up, -z ahead).
+    const float kart = camera_focus_ + camera_back_;
+    const float rb = diorama_reach_ * kart, k = diorama_size_ / rb;
+    const float b[3] = {0.0f, 0.0f, -kart};
+    const float p[3] = {b[0] - diorama_centre_[0] / k, b[1] - diorama_centre_[1] / k, b[2] - diorama_centre_[2] / k};
+    const float ro = 2.0f / k;
+    const float dx = p[0] - b[0], dy = p[1] - b[1], dz = p[2] - b[2];
+    const float dist = std::sqrt(dx * dx + dy * dy + dz * dz);
+    float s[4];
+    if (dist + rb <= ro) {
+      s[0] = p[0], s[1] = p[1], s[2] = p[2], s[3] = ro;
+    } else if (dist + ro <= rb) {
+      s[0] = b[0], s[1] = b[1], s[2] = b[2], s[3] = rb;
+    } else {
+      const float R = 0.5f * (dist + rb + ro), t = (R - rb) / std::max(dist, 1e-6f);
+      s[0] = b[0] + dx * t, s[1] = b[1] + dy * t, s[2] = b[2] + dz * t, s[3] = R;
+    }
+    s[3] *= 1.05f;
+    for (int i = 0; i < 4; ++i) gx::Frontend::g_cull_sphere[i].store(s[i], std::memory_order_relaxed);
+    margin = std::sqrt(s[0] * s[0] + s[1] * s[1] + s[2] * s[2]) + s[3];  // the near cull's opening
+  } else {
+    gx::Frontend::g_cull_sphere[3].store(0.0f, std::memory_order_relaxed);
+  }
   gx::Frontend::g_cull_margin.store(margin, std::memory_order_relaxed);
   // The near cull: whatever "draw around" says, in immersive what is under
   // and just behind the camera (the bridge's planks) stays.

@@ -30,6 +30,7 @@ constexpr int kStep = 3;          // a vertex every this many depth texels
 constexpr float kNear = 0.02f;    // m: nearer than this is clipped
 
 unsigned g_panel_w = 0, g_panel_h = 0;
+unsigned g_used_w = 0, g_used_h = 0;  // the source's part of each eye's panel (set_source)
 // The source's textures, a few in turn: a picture goes into one the GPU is
 // done with (one still read by the frames in flight would make the upload
 // wait for them, or the driver copy the 19 MB image, at every picture).
@@ -50,7 +51,7 @@ GLsizei g_grid_indices = 0;
 int g_grid_nx = 0, g_grid_ny = 0;
 GLuint g_warp = 0, g_copy = 0, g_copy_vao = 0;
 GLint u_depth = -1, u_color = -1, u_clip = -1, u_tan = -1, u_plane = -1, u_dorigin = -1, u_dsize = -1,
-      u_cscale = -1, u_coffset = -1;
+      u_cscale = -1, u_coffset = -1, u_cutout = -1, u_cclamp = -1;
 GLint c_color = -1, c_rect = -1;
 GLuint g_rb = 0;                      // the depth buffer for the grids
 unsigned g_rb_w = 0, g_rb_h = 0;
@@ -68,15 +69,21 @@ uniform highp ivec2 u_dorigin;       // the eye's depth in the depth texture
 uniform highp ivec2 u_dsize;
 uniform highp vec2 u_cscale, u_coffset;  // the colour's uv
 out highp vec2 v_uv;
+out mediump float v_alpha;
 void main() {
   ivec2 t = clamp(ivec2(a_uv * vec2(u_dsize)), ivec2(0), u_dsize - 1);
   // The nearest of the texel and its neighbours: an edge's vertices go with
   // what is in front (its outline stays whole; the background stretches).
-  highp float v = texelFetch(u_depth, u_dorigin + t, 0).r;
-  v = max(v, texelFetch(u_depth, u_dorigin + clamp(t + ivec2(1, 0), ivec2(0), u_dsize - 1), 0).r);
-  v = max(v, texelFetch(u_depth, u_dorigin + clamp(t + ivec2(0, 1), ivec2(0), u_dsize - 1), 0).r);
-  v = max(v, texelFetch(u_depth, u_dorigin + clamp(t - ivec2(1, 0), ivec2(0), u_dsize - 1), 0).r);
-  v = max(v, texelFetch(u_depth, u_dorigin + clamp(t - ivec2(0, 1), ivec2(0), u_dsize - 1), 0).r);
+  // (negative: the immersive model's outline, its depth the same; drawn
+  // translucent with the cut-out)
+  highp float d0 = texelFetch(u_depth, u_dorigin + t, 0).r;
+  highp float d1 = texelFetch(u_depth, u_dorigin + clamp(t + ivec2(1, 0), ivec2(0), u_dsize - 1), 0).r;
+  highp float d2 = texelFetch(u_depth, u_dorigin + clamp(t + ivec2(0, 1), ivec2(0), u_dsize - 1), 0).r;
+  highp float d3 = texelFetch(u_depth, u_dorigin + clamp(t - ivec2(1, 0), ivec2(0), u_dsize - 1), 0).r;
+  highp float d4 = texelFetch(u_depth, u_dorigin + clamp(t - ivec2(0, 1), ivec2(0), u_dsize - 1), 0).r;
+  highp float solid = max(max(max(d0, d1), max(d2, d3)), d4);
+  highp float v = max(max(max(abs(d0), abs(d1)), max(abs(d2), abs(d3))), abs(d4));
+  v_alpha = solid > 0.0 ? 1.0 : v > 0.0 ? 0.3 : 0.0;  // the cut-out: nothing drawn there
   if (!(v > 0.0)) v = u_plane;
   highp vec2 tn = vec2(mix(u_tan.x, u_tan.y, a_uv.x), mix(u_tan.z, u_tan.w, a_uv.y));
   gl_Position = u_clip * vec4(tn, -1.0, v);
@@ -87,9 +94,15 @@ void main() {
 const char* kWarpFs = R"(#version 300 es
 precision mediump float;
 uniform sampler2D u_color;
+uniform float u_cutout;  // 1: what was not drawn transparent (premultiplied)
+uniform highp vec4 u_cclamp;  // the eye's part of the colour (uv), half a texel in
 in highp vec2 v_uv;
+in mediump float v_alpha;
 out vec4 o_color;
-void main() { o_color = vec4(texture(u_color, v_uv).rgb, 1.0); }
+void main() {
+  float a = mix(1.0, v_alpha, u_cutout);
+  o_color = vec4(texture(u_color, clamp(v_uv, u_cclamp.xy, u_cclamp.zw)).rgb * a, a);
+}
 )";
 
 // The menu's panel as it is: one triangle over the viewport.
@@ -292,6 +305,8 @@ bool init(unsigned panel_width, unsigned panel_height) {
   u_dsize = glGetUniformLocation(g_warp, "u_dsize");
   u_cscale = glGetUniformLocation(g_warp, "u_cscale");
   u_coffset = glGetUniformLocation(g_warp, "u_coffset");
+  u_cutout = glGetUniformLocation(g_warp, "u_cutout");
+  u_cclamp = glGetUniformLocation(g_warp, "u_cclamp");
   c_color = glGetUniformLocation(g_copy, "u_color");
   c_rect = glGetUniformLocation(g_copy, "u_rect");
   glGenVertexArrays(1, &g_copy_vao);
@@ -313,7 +328,8 @@ bool init(unsigned panel_width, unsigned panel_height) {
 }
 
 bool set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
-                unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu) {
+                unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu,
+                unsigned used_width, unsigned used_height) {
   if (!g_ok || height != g_panel_h || width > 3 * g_panel_w || depth_width < 2) return false;
   int s = -1;
   for (int i = 1; i < kSources && s < 0; ++i) {
@@ -357,6 +373,9 @@ bool set_source(const unsigned char* rgba, unsigned width, unsigned height, cons
   g_drawn[0] = drawn[0];
   g_drawn[1] = drawn[1];
   g_menu = menu;
+  const bool part = used_width >= 64 && used_height >= 64 && used_width <= g_panel_w && used_height <= g_panel_h;
+  g_used_w = part ? used_width : g_panel_w;
+  g_used_h = part ? used_height : g_panel_h;
   g_has = true;
   return true;
 }
@@ -370,7 +389,7 @@ unsigned take_busy() {
 bool has_source() { return g_ok && g_has; }
 void drop_source() { g_has = false; }
 
-void render(GLuint target, unsigned target_width, unsigned target_height, const Eye now[2]) {
+void render(GLuint target, unsigned target_width, unsigned target_height, const Eye now[2], bool cutout) {
   if (!has_source()) return;
   const GLuint fbo = fbo_for(target, target_width, target_height);
   if (!fbo) return;
@@ -381,7 +400,7 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
   glDepthMask(GL_TRUE);
   glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
   glViewport(0, 0, 2 * g_panel_w, g_panel_h);
-  glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
+  glClearColor(0.0f, 0.0f, 0.0f, cutout ? 0.0f : 1.0f);
   glClearDepthf(1.0f);
   glEnable(GL_SCISSOR_TEST);
   glScissor(0, 0, 2 * g_panel_w, g_panel_h);
@@ -391,6 +410,7 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
   glDepthFunc(GL_LESS);
 
   glUseProgram(g_warp);
+  glUniform1f(u_cutout, cutout ? 1.0f : 0.0f);
   glActiveTexture(GL_TEXTURE0);
   glBindTexture(GL_TEXTURE_2D, g_depth);
   glUniform1i(u_depth, 0);
@@ -412,14 +432,19 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
     glUniform1f(u_plane, g_drawn[e].plane > 0.0f ? 1.0f / g_drawn[e].plane : 0.0f);
     glUniform2i(u_dorigin, static_cast<GLint>(e * dw), 0);
     glUniform2i(u_dsize, static_cast<GLint>(dw), static_cast<GLint>(g_depth_h));
-    glUniform2f(u_cscale, 1.0f / 3.0f, 1.0f);
+    // The source's part of the eye's panel, drawn into the same part of
+    // the target (the layer's imageRect).
+    const float tw = 3.0f * g_panel_w, th = static_cast<float>(g_panel_h);
+    glUniform2f(u_cscale, g_used_w / tw, g_used_h / th);
     glUniform2f(u_coffset, static_cast<float>(e) / 3.0f, 0.0f);
-    glViewport(static_cast<GLint>(e * g_panel_w), 0, g_panel_w, g_panel_h);
+    glUniform4f(u_cclamp, (e * g_panel_w + 0.5f) / tw, 0.5f / th, (e * g_panel_w + g_used_w - 0.5f) / tw,
+                (g_used_h - 0.5f) / th);
+    glViewport(static_cast<GLint>(e * g_panel_w), 0, g_used_w, g_used_h);
     // A viewport does not clip: what the reprojection throws past this eye's
     // edge (the head has turned since the picture was drawn) would be drawn
     // into the other eye's half, and win its depth test. Scissor to the eye.
     glEnable(GL_SCISSOR_TEST);
-    glScissor(static_cast<GLint>(e * g_panel_w), 0, g_panel_w, g_panel_h);
+    glScissor(static_cast<GLint>(e * g_panel_w), 0, g_used_w, g_used_h);
     glDrawElements(GL_TRIANGLES, g_grid_indices, GL_UNSIGNED_INT, nullptr);
     glDisable(GL_SCISSOR_TEST);
   }

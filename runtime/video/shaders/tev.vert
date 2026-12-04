@@ -37,7 +37,18 @@ layout(set = 1, binding = 0, std140) uniform Stereo {
   vec4 immersive;
   vec4 unproject;
   mat4 view_proj;
+  // The immersive mode's model (Renderer::set_diorama): xyz the bubble's
+  // centre in the game camera's view space, w its radius (0: no bubble).
+  // What lies outside is clipped (per vertex: the GPU cuts the triangles
+  // across it along the line between their corners).
+  vec4 bubble;
+  // Around it, the track's outline up to 2 m from the player: xyz the
+  // player (the room's origin) in the same space, w that radius. Beyond it
+  // all is clipped (per vertex); between the two, tev.frag.
+  vec4 outer;
 };
+
+out float gl_ClipDistance[1];
 
 layout(location = 0) out vec4 v_color0;
 layout(location = 1) out vec4 v_color1;
@@ -59,9 +70,14 @@ layout(location = 12) flat out float v_eyez;
 // (w = 1; its distance through the depth function); the rest: the game's
 // clip z and w (w = 0).
 layout(location = 13) out vec4 v_fog;
+// The model's bubble (tev.frag IMMERSIVE_DEPTH: inside it as drawn; outside,
+// the ground's outline), w 0 without.
+layout(location = 14) flat out vec4 v_bubble;
 
 void main() {
   vec4 pos = in_pos + camera;
+  gl_ClipDistance[0] = 1.0;
+  v_bubble = vec4(0.0);
   v_view = vec3(0.0);
   v_depthfn = vec3(0.0);
   v_eyez = immersive.x != 0.0 ? 1.0 : 0.0;
@@ -82,6 +98,10 @@ void main() {
     // triangle (the bridge's deck) interpolated from its corners came out
     // behind what lay under it. Here only a depth inside the clip range.
     v_view = v;
+    if (bubble.w > 0.0) {
+      gl_ClipDistance[0] = outer.w - length(v - outer.xyz);
+      v_bubble = bubble;
+    }
     v_depthfn = vec3(immersive.z > 0.0 ? max(-immersive.w / immersive.z, 1e-4) : 1e-4, immersive.z, immersive.w);
     pos = view_proj * vec4(v * immersive.y, 1.0);
     pos.z = 0.5 * pos.w;

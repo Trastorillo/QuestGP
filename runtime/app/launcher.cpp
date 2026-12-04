@@ -67,7 +67,7 @@
 // android/app/src/main/cpp/xr_layer.cpp
 extern "C" bool opengp_xr_active(unsigned* width, unsigned* height);
 extern "C" void opengp_xr_frame(const unsigned char* rgba, unsigned width, unsigned height, bool stereo, bool menu,
-                                unsigned tag);
+                                unsigned tag, unsigned used_width, unsigned used_height);
 
 extern "C" void opengp_xr_set_menu(bool open);
 extern "C" void opengp_xr_set_on_track(bool on);
@@ -1054,6 +1054,14 @@ int run(const Game& game, int argc, char** argv) {
             if (vr_view.draw_around != seen.draw_around) merged.draw_around = vr_view.draw_around;
             if (vr_view.reprojection != seen.reprojection) merged.reprojection = vr_view.reprojection;
             if (vr_view.backdrop != seen.backdrop) merged.backdrop = vr_view.backdrop;
+            if (vr_view.diorama != seen.diorama) merged.diorama = vr_view.diorama;
+            if (vr_view.diorama_reach != seen.diorama_reach) merged.diorama_reach = vr_view.diorama_reach;
+            if (vr_view.diorama_x != seen.diorama_x || vr_view.diorama_y != seen.diorama_y ||
+                vr_view.diorama_z != seen.diorama_z) {
+              merged.diorama_x = vr_view.diorama_x;
+              merged.diorama_y = vr_view.diorama_y;
+              merged.diorama_z = vr_view.diorama_z;
+            }
             opengp_xr_set_view(&merged);
             opengp_xr_get_view(&now);
           }
@@ -1140,6 +1148,9 @@ int run(const Game& game, int argc, char** argv) {
           renderer.set_immersive(immersive, eyes.tag, immersive ? eyes.view_proj : nullptr,
                                  window ? std::max(now.depth, 0.5f) : 1.6f * now.world_scale, window,
                                  eyes.window_half_width);
+          // The model: a bubble 35 cm across at world scale 1 (radius).
+          renderer.set_diorama(immersive && !window && now.diorama != 0 ? 0.35f * now.world_scale : 0.0f,
+                               now.diorama_reach, now.diorama_x, now.diorama_y, now.diorama_z);
           gx::Frontend::g_cull_widen.store(immersive && !window ? static_cast<u32>(std::clamp(now.draw_around, 0, 2)) : 0u,
                                            std::memory_order_relaxed);
         }

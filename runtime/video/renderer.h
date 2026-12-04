@@ -125,7 +125,13 @@ class Renderer {
   // wide: the game (both eyes with stereo: left, right), then the overlay
   // (the menu) on its own, premultiplied over transparency, when `menu`.
   // `tag`: an immersive picture's eyes (set_immersive), 0 otherwise.
-  using XrSink = void (*)(const u8* rgba, u32 width, u32 height, bool stereo, bool menu, unsigned tag);
+  // `used_width` x `used_height`: the part of each eye's panel the game's
+  // picture fills, from its bottom left (rows from the top: the last ones).
+  // The immersive eyes go out at the size they were drawn (the headset's
+  // compositor does the one scaling to the display, with its sharpening);
+  // otherwise the whole panel.
+  using XrSink = void (*)(const u8* rgba, u32 width, u32 height, bool stereo, bool menu, unsigned tag,
+                          u32 used_width, u32 used_height);
   void set_xr_output(XrSink sink, u32 width, u32 height) {
     xr_sink_ = sink;
     xr_width_ = width;
@@ -303,7 +309,7 @@ class Renderer {
   float stereo_focus_ = 0.0f;
   float stereo_near_ = 0.0f;  // the scene's nearest (1st percentile of the depths), eased
   int eye_ = 0;
-  float pushed_stereo_[32] = {};
+  float pushed_stereo_[40] = {};
   bool immersive_on_ = false;
   unsigned immersive_tag_ = 0;
   float immersive_vp_[2][16] = {};
@@ -322,6 +328,17 @@ class Renderer {
   void set_pixel_depth(bool on) { pixel_depth_ = on; }
   // The immersive eyes' culling by facing: 1 on, -1 the other sense, 0 off (xr.ini face_cull).
   void set_face_cull(int mode) { face_cull_ = mode; }
+  // The immersive mode as a model: the world around the kart in a bubble of
+  // this radius (metres) on a table in front of the player; 0 off.
+  // reach: the bubble's radius in the world, in the kart's distances.
+  // x, y, z: the bubble's centre in the room (metres).
+  void set_diorama(float radius_m, float reach, float x, float y, float z) {
+    diorama_size_ = radius_m;
+    diorama_reach_ = std::max(reach, 0.5f);
+    diorama_centre_[0] = x;
+    diorama_centre_[1] = y;
+    diorama_centre_[2] = z;
+  }
  private:
   bool debug_no_depth_ = false;
   bool pixel_depth_ = true;
@@ -330,6 +347,9 @@ class Renderer {
   // The XFB copy's rectangle in the EFB as an NDC transform (x, y scale,
   // x, y offset): the eyes' field is the picture's, not the EFB's.
   float immersive_rect_[4] = {1, 1, 0, 0};
+  float diorama_size_ = 0.0f;
+  float diorama_reach_ = 3.0f;
+  float diorama_centre_[3] = {0.0f, -0.35f, -0.7f};
   unsigned xr_tag_frame_ = 0;     // the picture being recorded's tag
   bool stereo_pushed_ = false;
   void push_stereo(const gx::DrawCmd& d);
@@ -371,6 +391,7 @@ class Renderer {
   SDL_GPUTexture* xr_menu_texture_ = nullptr;   // the overlay's own panel
   bool xr_menu_frame_ = false;                  // the picture being recorded has it
   bool xr_stereo_frame_ = false;  // the picture being recorded holds both eyes
+  u32 xr_used_w_frame_ = 0, xr_used_h_frame_ = 0;  // the eyes' part of their panels (XrSink)
   // The last stereo frame's left-eye XFB (the right eye's is last_xfb_), for
   // redraw() to show both eyes again (the menu over a paused game).
   SDL_GPUTexture* xr_left_xfb_ = nullptr;
@@ -383,6 +404,7 @@ class Renderer {
     bool stereo = false;
     bool menu = false;
     unsigned tag = 0;
+    u32 used_w = 0, used_h = 0;
     SDL_GPUTransferBuffer* depth_transfer = nullptr;
     bool depth = false;
   };
