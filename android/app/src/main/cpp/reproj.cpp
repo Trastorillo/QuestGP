@@ -58,6 +58,12 @@ unsigned g_rb_w = 0, g_rb_h = 0;
 std::map<GLuint, GLuint> g_fbos;      // per swapchain image
 bool g_ok = false, g_has = false, g_menu = false;
 Eye g_drawn[2];
+// The shared pictures (set_source_shared): the renderer's buffers, one per
+// eye (rows from the top: flipped), sampled as they are; not this module's.
+bool g_ext = false, g_decode = false;
+GLuint g_ext_color[3] = {}, g_ext_depth[2] = {};
+GLint u_flip = -1, u_dflip = -1, u_decode = -1, c_decode = -1;
+std::map<GLuint, GLuint> g_copy_fbos;  // copy_panel's targets (no depth)
 
 const char* kWarpVs = R"(#version 300 es
 layout(location = 0) in vec2 a_uv;   // over the eye's picture, from its bottom left
@@ -68,19 +74,25 @@ uniform highp float u_plane;         // the window's plane (1 / distance), 0: no
 uniform highp ivec2 u_dorigin;       // the eye's depth in the depth texture
 uniform highp ivec2 u_dsize;
 uniform highp vec2 u_cscale, u_coffset;  // the colour's uv
+uniform int u_dflip;                 // 1: the depth's rows from the top (a shared picture)
 out highp vec2 v_uv;
 out mediump float v_alpha;
+highp float depth_at(ivec2 p) {
+  p = clamp(p, ivec2(0), u_dsize - 1);
+  if (u_dflip != 0) p.y = u_dsize.y - 1 - p.y;
+  return texelFetch(u_depth, u_dorigin + p, 0).r;
+}
 void main() {
   ivec2 t = clamp(ivec2(a_uv * vec2(u_dsize)), ivec2(0), u_dsize - 1);
   // The nearest of the texel and its neighbours: an edge's vertices go with
   // what is in front (its outline stays whole; the background stretches).
   // (negative: the immersive model's outline, its depth the same; drawn
   // translucent with the cut-out)
-  highp float d0 = texelFetch(u_depth, u_dorigin + t, 0).r;
-  highp float d1 = texelFetch(u_depth, u_dorigin + clamp(t + ivec2(1, 0), ivec2(0), u_dsize - 1), 0).r;
-  highp float d2 = texelFetch(u_depth, u_dorigin + clamp(t + ivec2(0, 1), ivec2(0), u_dsize - 1), 0).r;
-  highp float d3 = texelFetch(u_depth, u_dorigin + clamp(t - ivec2(1, 0), ivec2(0), u_dsize - 1), 0).r;
-  highp float d4 = texelFetch(u_depth, u_dorigin + clamp(t - ivec2(0, 1), ivec2(0), u_dsize - 1), 0).r;
+  highp float d0 = depth_at(t);
+  highp float d1 = depth_at(t + ivec2(1, 0));
+  highp float d2 = depth_at(t + ivec2(0, 1));
+  highp float d3 = depth_at(t - ivec2(1, 0));
+  highp float d4 = depth_at(t - ivec2(0, 1));
   highp float solid = max(max(max(d0, d1), max(d2, d3)), d4);
   highp float v = max(max(max(abs(d0), abs(d1)), max(abs(d2), abs(d3))), abs(d4));
   v_alpha = solid > 0.0 ? 1.0 : v > 0.0 ? 0.3 : 0.0;  // the cut-out: nothing drawn there
@@ -96,12 +108,18 @@ precision mediump float;
 uniform sampler2D u_color;
 uniform float u_cutout;  // 1: what was not drawn transparent (premultiplied)
 uniform highp vec4 u_cclamp;  // the eye's part of the colour (uv), half a texel in
+uniform int u_flip;    // 1: the colour's rows from the top (a shared picture)
+uniform int u_decode;  // 1: the colour's sRGB decoded here (a shared picture is RGBA8)
 in highp vec2 v_uv;
 in mediump float v_alpha;
 out vec4 o_color;
 void main() {
   float a = mix(1.0, v_alpha, u_cutout);
-  o_color = vec4(texture(u_color, clamp(v_uv, u_cclamp.xy, u_cclamp.zw)).rgb * a, a);
+  highp vec2 uv = clamp(v_uv, u_cclamp.xy, u_cclamp.zw);
+  if (u_flip != 0) uv.y = 1.0 - uv.y;
+  vec3 c = texture(u_color, uv).rgb;
+  if (u_decode != 0) c = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), c));
+  o_color = vec4(c * a, a);
 }
 )";
 
@@ -119,9 +137,14 @@ void main() {
 const char* kCopyFs = R"(#version 300 es
 precision mediump float;
 uniform sampler2D u_color;
+uniform int u_decode;  // 1: sRGB decoded here (an RGBA8 source into an sRGB target)
 in highp vec2 v_uv;
 out vec4 o_color;
-void main() { o_color = texture(u_color, v_uv); }
+void main() {
+  vec4 t = texture(u_color, v_uv);
+  if (u_decode != 0) t.rgb = mix(t.rgb / 12.92, pow((t.rgb + 0.055) / 1.055, vec3(2.4)), step(vec3(0.04045), t.rgb));
+  o_color = t;
+}
 )";
 
 GLuint compile(GLenum type, const char* src) {
@@ -309,6 +332,10 @@ bool init(unsigned panel_width, unsigned panel_height) {
   u_cclamp = glGetUniformLocation(g_warp, "u_cclamp");
   c_color = glGetUniformLocation(g_copy, "u_color");
   c_rect = glGetUniformLocation(g_copy, "u_rect");
+  c_decode = glGetUniformLocation(g_copy, "u_decode");
+  u_flip = glGetUniformLocation(g_warp, "u_flip");
+  u_dflip = glGetUniformLocation(g_warp, "u_dflip");
+  u_decode = glGetUniformLocation(g_warp, "u_decode");
   glGenVertexArrays(1, &g_copy_vao);
 
   glGenTextures(kSources, g_colors);
@@ -376,8 +403,79 @@ bool set_source(const unsigned char* rgba, unsigned width, unsigned height, cons
   const bool part = used_width >= 64 && used_height >= 64 && used_width <= g_panel_w && used_height <= g_panel_h;
   g_used_w = part ? used_width : g_panel_w;
   g_used_h = part ? used_height : g_panel_h;
+  g_ext = false;
   g_has = true;
   return true;
+}
+
+bool set_source_shared(const GLuint color[3], const GLuint depth[2], unsigned depth_width, unsigned depth_height,
+                       const Eye drawn[2], bool menu, unsigned used_width, unsigned used_height, bool decode) {
+  if (!g_ok || !color[0] || !color[1] || !depth[0] || !depth[1] || depth_width < 2 || depth_height < 2 ||
+      (menu && !color[2]))
+    return false;
+  for (int i = 0; i < 3; ++i) g_ext_color[i] = color[i];
+  for (int e = 0; e < 2; ++e) g_ext_depth[e] = depth[e];
+  g_depth_w = 2 * depth_width;  // as the read back's: both eyes side by side
+  g_depth_h = depth_height;
+  make_grid(depth_width, depth_height);
+  g_drawn[0] = drawn[0];
+  g_drawn[1] = drawn[1];
+  g_menu = menu;
+  const bool part = used_width >= 64 && used_height >= 64 && used_width <= g_panel_w && used_height <= g_panel_h;
+  g_used_w = part ? used_width : g_panel_w;
+  g_used_h = part ? used_height : g_panel_h;
+  g_decode = decode;
+  g_ext = true;
+  g_has = true;
+  return true;
+}
+
+void copy_panel(GLuint target, GLuint source, int x, int y, int width, int height, bool flip, bool decode) {
+  if (!g_ok || !target || !source) return;
+  GLuint fbo = 0;
+  if (auto it = g_copy_fbos.find(target); it != g_copy_fbos.end()) {
+    fbo = it->second;
+  } else {
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
+    const GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) {
+      RLOG("copy: framebuffer incomplete 0x%x", status);
+      glBindFramebuffer(GL_FRAMEBUFFER, 0);
+      glDeleteFramebuffers(1, &fbo);
+      return;
+    }
+    g_copy_fbos.emplace(target, fbo);
+  }
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glDisable(GL_SCISSOR_TEST);
+  glDisable(GL_BLEND);
+  glDisable(GL_DEPTH_TEST);
+  glDisable(GL_CULL_FACE);
+  glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+  glViewport(x, y, width, height);
+  glUseProgram(g_copy);
+  glActiveTexture(GL_TEXTURE1);
+  glBindTexture(GL_TEXTURE_2D, source);
+  glUniform1i(c_color, 1);
+  glUniform1i(c_decode, decode ? 1 : 0);
+  if (flip) glUniform4f(c_rect, 0.0f, 1.0f, 1.0f, 0.0f);
+  else glUniform4f(c_rect, 0.0f, 0.0f, 1.0f, 1.0f);
+  glBindVertexArray(g_copy_vao);
+  glDrawArrays(GL_TRIANGLES, 0, 3);
+  glBindVertexArray(0);
+  glUseProgram(0);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  glActiveTexture(GL_TEXTURE0);
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+}
+
+void forget_target(GLuint target) {
+  if (auto it = g_copy_fbos.find(target); it != g_copy_fbos.end()) {
+    glDeleteFramebuffers(1, &it->second);
+    g_copy_fbos.erase(it);
+  }
 }
 
 unsigned take_busy() {
@@ -387,7 +485,10 @@ unsigned take_busy() {
 }
 
 bool has_source() { return g_ok && g_has; }
-void drop_source() { g_has = false; }
+void drop_source() {
+  g_has = false;
+  g_ext = false;
+}
 
 void render(GLuint target, unsigned target_width, unsigned target_height, const Eye now[2], bool cutout) {
   if (!has_source()) return;
@@ -411,11 +512,14 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
 
   glUseProgram(g_warp);
   glUniform1f(u_cutout, cutout ? 1.0f : 0.0f);
+  glUniform1i(u_flip, g_ext ? 1 : 0);
+  glUniform1i(u_dflip, g_ext ? 1 : 0);
+  glUniform1i(u_decode, g_ext && g_decode ? 1 : 0);
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, g_depth);
+  glBindTexture(GL_TEXTURE_2D, g_ext ? g_ext_depth[0] : g_depth);
   glUniform1i(u_depth, 0);
   glActiveTexture(GL_TEXTURE1);
-  glBindTexture(GL_TEXTURE_2D, g_color);
+  glBindTexture(GL_TEXTURE_2D, g_ext ? g_ext_color[0] : g_color);
   glUniform1i(u_color, 1);
   glBindVertexArray(g_grid_vao);
   const unsigned dw = g_depth_w / 2;
@@ -430,15 +534,29 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
     const XrFovf& f = g_drawn[e].fov;
     glUniform4f(u_tan, std::tan(f.angleLeft), std::tan(f.angleRight), std::tan(f.angleDown), std::tan(f.angleUp));
     glUniform1f(u_plane, g_drawn[e].plane > 0.0f ? 1.0f / g_drawn[e].plane : 0.0f);
-    glUniform2i(u_dorigin, static_cast<GLint>(e * dw), 0);
     glUniform2i(u_dsize, static_cast<GLint>(dw), static_cast<GLint>(g_depth_h));
-    // The source's part of the eye's panel, drawn into the same part of
-    // the target (the layer's imageRect).
-    const float tw = 3.0f * g_panel_w, th = static_cast<float>(g_panel_h);
-    glUniform2f(u_cscale, g_used_w / tw, g_used_h / th);
-    glUniform2f(u_coffset, static_cast<float>(e) / 3.0f, 0.0f);
-    glUniform4f(u_cclamp, (e * g_panel_w + 0.5f) / tw, 0.5f / th, (e * g_panel_w + g_used_w - 0.5f) / tw,
-                (g_used_h - 0.5f) / th);
+    if (g_ext) {
+      // A shared picture: the eye's own depth and colour, the colour all
+      // the picture (its buffer is the size drawn).
+      glActiveTexture(GL_TEXTURE0);
+      glBindTexture(GL_TEXTURE_2D, g_ext_depth[e]);
+      glActiveTexture(GL_TEXTURE1);
+      glBindTexture(GL_TEXTURE_2D, g_ext_color[e]);
+      glUniform2i(u_dorigin, 0, 0);
+      glUniform2f(u_cscale, 1.0f, 1.0f);
+      glUniform2f(u_coffset, 0.0f, 0.0f);
+      const float cw = static_cast<float>(g_used_w), ch = static_cast<float>(g_used_h);
+      glUniform4f(u_cclamp, 0.5f / cw, 0.5f / ch, 1.0f - 0.5f / cw, 1.0f - 0.5f / ch);
+    } else {
+      glUniform2i(u_dorigin, static_cast<GLint>(e * dw), 0);
+      // The source's part of the eye's panel, drawn into the same part of
+      // the target (the layer's imageRect).
+      const float tw = 3.0f * g_panel_w, th = static_cast<float>(g_panel_h);
+      glUniform2f(u_cscale, g_used_w / tw, g_used_h / th);
+      glUniform2f(u_coffset, static_cast<float>(e) / 3.0f, 0.0f);
+      glUniform4f(u_cclamp, (e * g_panel_w + 0.5f) / tw, 0.5f / th, (e * g_panel_w + g_used_w - 0.5f) / tw,
+                  (g_used_h - 0.5f) / th);
+    }
     glViewport(static_cast<GLint>(e * g_panel_w), 0, g_used_w, g_used_h);
     // A viewport does not clip: what the reprojection throws past this eye's
     // edge (the head has turned since the picture was drawn) would be drawn
@@ -454,7 +572,15 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
   if (g_menu) {
     glUseProgram(g_copy);
     glUniform1i(c_color, 1);
-    glUniform4f(c_rect, 2.0f / 3.0f, 0.0f, 1.0f, 1.0f);
+    if (g_ext) {
+      glActiveTexture(GL_TEXTURE1);
+      glBindTexture(GL_TEXTURE_2D, g_ext_color[2]);
+      glUniform1i(c_decode, g_decode ? 1 : 0);
+      glUniform4f(c_rect, 0.0f, 1.0f, 1.0f, 0.0f);
+    } else {
+      glUniform1i(c_decode, 0);
+      glUniform4f(c_rect, 2.0f / 3.0f, 0.0f, 1.0f, 1.0f);
+    }
     glViewport(static_cast<GLint>(2 * g_panel_w), 0, g_panel_w, g_panel_h);
     glBindVertexArray(g_copy_vao);
     glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -467,6 +593,7 @@ void render(GLuint target, unsigned target_width, unsigned target_height, const 
   const GLenum discard = GL_DEPTH_ATTACHMENT;
   glInvalidateFramebuffer(GL_FRAMEBUFFER, 1, &discard);
   glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  if (g_ext) return;  // the layer fences the shared picture itself
   if (g_fences[g_source]) glDeleteSync(g_fences[g_source]);
   g_fences[g_source] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
 }

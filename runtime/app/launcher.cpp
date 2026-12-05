@@ -2,6 +2,7 @@
 
 #include "app/launcher.h"
 #include "app/xr_view.h"
+#include "app/xr_dynres.h"
 
 #include <algorithm>
 #include <atomic>
@@ -76,6 +77,10 @@ extern "C" void opengp_xr_set_scene(int scene);
 extern "C" unsigned opengp_xr_headset_frames(void);
 extern "C" float opengp_xr_refresh(void);
 extern "C" void opengp_xr_depth(const unsigned short* depth, unsigned width, unsigned height, unsigned tag);
+// The pictures in AHardwareBuffers (video/xr_shared.h), unless xr.ini says
+// zero_copy = 0 or the layer's GLES cannot import them.
+extern "C" bool opengp_xr_zero_copy(void);
+extern "C" void opengp_xr_shared_frame(const video::XrSharedPicture* picture);
 #endif
 
 namespace app {
@@ -817,6 +822,7 @@ int run(const Game& game, int argc, char** argv) {
     if (xr) {
       renderer.set_xr_output(opengp_xr_frame, xr_width, xr_height);
       renderer.set_xr_depth_output(opengp_xr_depth);
+      if (opengp_xr_zero_copy()) renderer.set_xr_shared_output(opengp_xr_shared_frame);
       // The Quest's GPU: a shader per GX configuration, not the ubershader.
       if (!std::getenv("OPENGP_UBERSHADER")) {
         renderer.set_specialise(true);
@@ -909,6 +915,8 @@ int run(const Game& game, int argc, char** argv) {
     // The headset's dynamic resolution: the scale chosen (the most), and the
     // one drawn at, lowered while the GPU is too late for the game's frames.
     float xr_scale_max = 1.0f, xr_scale = 1.0f;
+    // The resolution and picture rate's ladder (app/xr_dynres.h).
+    static XrDynres xr_dynres;
     // ... and no more than the screen or the 3D window shows: the display's
     // pixels across it (the immersive mode: none, it fills the eyes).
     float xr_scale_cap = 8.0f;
@@ -934,6 +942,8 @@ int run(const Game& game, int argc, char** argv) {
                               ? settings.xr_resolution
                               : static_cast<float>(internal_scale(settings.internal_resolution, xr ? std::min(ph, 960) : ph));
       xr_scale_max = xr_scale = scale;
+      xr_dynres.reset(scale);
+      xr_dynres.set_top(std::min(xr_scale_max, xr_scale_cap));
       renderer.set_scale(scale);
       applied = settings;
       applied_width = pw, applied_height = ph;
@@ -1093,7 +1103,9 @@ int run(const Game& game, int argc, char** argv) {
             opengp_xr_set_aspect((640.0f + 2.0f * static_cast<float>(side)) / 480.0f);
             // The screen's angle (its width and distance scale together with
             // the world scale), at about 25 display pixels a degree (Quest 3),
-            // at most the image's width; a tenth more to spare. Looked at once
+            // at most the image's width; a quarter more (supersampled: the GPU
+            // has room for it, and the ladder lowers it when not), in eighths
+            // like the ladder's steps (app/xr_dynres.h). Looked at once
             // a second, so that resizing it does not change the scale each frame.
             static auto next_cap = std::chrono::steady_clock::now();
             if (const auto t = std::chrono::steady_clock::now(); t >= next_cap) {
@@ -1103,15 +1115,17 @@ int run(const Game& game, int argc, char** argv) {
               if (mode != 2 && now.screen_distance > 0.0f) {
                 const float degrees = 2.0f * std::atan(now.screen_width / (2.0f * now.screen_distance)) * 57.29578f;
                 const float pixels = std::min(degrees * 25.0f, static_cast<float>(xr_width));
-                cap = std::max(1.0f, std::round(pixels * 1.1f / (640.0f + 2.0f * static_cast<float>(side)) * 4.0f) / 4.0f);
+                cap = std::max(1.0f, std::round(pixels * 1.25f / (640.0f + 2.0f * static_cast<float>(side)) * 8.0f) / 8.0f);
               }
               if (cap != xr_scale_cap) {
                 std::fprintf(stderr, "[video] the screen shows at most %gx\n", static_cast<double>(cap));
                 xr_scale_cap = cap;
               }
               const float top = std::min(xr_scale_max, xr_scale_cap);
+              xr_dynres.set_top(top);
               if (xr_scale > top || (!settings.xr_dynamic_resolution && xr_scale != top)) {
                 xr_scale = top;
+                xr_dynres.reset(top);
                 renderer.set_scale(top);
               }
             }
@@ -1310,10 +1324,11 @@ int run(const Game& game, int argc, char** argv) {
       // When the GPU cannot draw all the game's 60 pictures a second, only a
       // part of them is drawn (spread evenly: 3 of 4, 1 of 2, 1 of 3), so the
       // headset keeps its own frames (see dynamic resolution below).
-      static constexpr int kRateNum[] = {1, 3, 1, 1}, kRateDen[] = {1, 4, 2, 3};
-      static constexpr int kRateFps[] = {60, 45, 30, 20};
-      static constexpr int kRates = 4;
-      static int rate = 0, credit = 0;
+      // (The rate: app/xr_dynres.h, judged with the resolution below.)
+      constexpr const int* kRateNum = XrDynres::kRateNum;
+      constexpr const int* kRateDen = XrDynres::kRateDen;
+      const int rate = xr && settings.xr_dynamic_resolution ? xr_dynres.rate() : 0;
+      static int credit = 0;
       static unsigned skipped_in_row = 0;
       if (frame->xfb) credit = std::min(credit + kRateNum[rate], kRateNum[rate] + kRateDen[rate]);
       // A frame the game waits on a readback of is drawn; the others' readbacks
@@ -1337,91 +1352,90 @@ int run(const Game& game, int argc, char** argv) {
         g_wait_ns.fetch_add(renderer.redraw(due));
         if (due) shown_ns = due;
       }
-      // Dynamic resolution (the headset): each second, the frames skipped and
-      // the time the drawn ones took. Too late (frames skipped, or drawing
-      // near the game's 16.7 ms), a quarter step down, to 1.5x at least; well
-      // in time for two seconds, a quarter step back up to the chosen scale.
-      // The time a frame takes is the GPU's only once it is behind (the
-      // renderer then waits for it), so a scale just in time looks far from
-      // it: a step up that had to come back down soon waits twice as long the
-      // next time (to a minute), and the second after a change (new targets)
-      // does not count.
+      // Dynamic resolution and picture rate (the headset; app/xr_dynres.h):
+      // judged twice a second on the runtime's GPU counters (or, without
+      // them, the frames skipped, the time drawing took and the headset's
+      // frames), a step of an eighth of the scale or of the picture rate.
       if (xr && settings.xr_dynamic_resolution && frame->xfb) {
-        static unsigned frames = 0, skipped = 0, in_time = 0, settle = 0, up_wait = 3, since_up = 1000;
+        static unsigned frames = 0, skipped = 0;
         static u64 drawn_ns = 0;
-        static auto window_end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        static unsigned gpu_serial = 0, gpu_readings = 0;
+        static float gpu_app = 0.0f, gpu_compositor = 0.0f, gpu_util = 0.0f;
+        static auto window_start = std::chrono::steady_clock::now();
+        static auto next_log = window_start + std::chrono::seconds(10);
         ++frames;
         if (behind) ++skipped;
         if (!skip) drawn_ns += render_ns;
-        if (std::chrono::steady_clock::now() >= window_end) {
-          window_end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+#ifdef __ANDROID__
+        // The counters' readings in this window (a new one every 100 ms).
+        OpengpXrGpu gpu{};
+        if (opengp_xr_gpu(&gpu) && gpu.serial != gpu_serial) {
+          gpu_serial = gpu.serial;
+          ++gpu_readings;
+          gpu_app += gpu.app_ms;
+          gpu_compositor += gpu.compositor_ms;
+          gpu_util += std::max(gpu.utilization, 0.0f);
+        }
+#endif
+        const auto now = std::chrono::steady_clock::now();
+        if (now - window_start >= std::chrono::milliseconds(500)) {
+          const double seconds = std::chrono::duration<double>(now - window_start).count();
+          window_start = now;
+          XrDynres::Window w;
+          w.frames = frames;
+          w.skipped = skipped;
           const unsigned drawn = frames - skipped;
-          const double ms = drawn ? drawn_ns / 1e6 / drawn : 0.0;
-          // The headset's own frames: the GPU shared with the game's picture
-          // (a heavy stretch, the colour tunnel) made it lose frames while
-          // the game itself was in time; fewer than 90 % of its refresh
-          // counts as late too.
+          w.drawn_ms = drawn ? drawn_ns / 1e6 / drawn : 0.0;
 #ifdef __ANDROID__
           static unsigned last_headset = 0;
           const unsigned headset_now = opengp_xr_headset_frames();
-          const float headset_fps = last_headset ? static_cast<float>(headset_now - last_headset) : 0.0f;
+          w.headset_fps = last_headset ? static_cast<float>((headset_now - last_headset) / seconds) : 0.0f;
           last_headset = headset_now;
-          const bool headset_late = headset_fps > 0.0f && headset_fps < 0.9f * opengp_xr_refresh();
-#else
-          const bool headset_late = false;
-          const float headset_fps = 0.0f;
+          w.refresh = opengp_xr_refresh();
+          if (gpu_readings) {
+            w.gpu = true;
+            w.app_ms = gpu_app / static_cast<float>(gpu_readings);
+            w.compositor_ms = gpu_compositor / static_cast<float>(gpu_readings);
+            w.utilization = gpu_util / static_cast<float>(gpu_readings);
+          }
 #endif
-          const float top = std::min(xr_scale_max, xr_scale_cap);
-          const float floor = std::min(1.5f, top);
-          float next = xr_scale;
-          ++since_up;
-          if (since_up > 30) up_wait = 3;  // held for half a minute: quick again
-          // A picture drawn less often has more time: 16.7 ms a game frame.
-          const double budget = static_cast<double>(kRateDen[rate]) / kRateNum[rate];
-          const bool late = skipped * 10 > frames || ms > 15.0 * budget || headset_late;
-          const bool well_in_time = skipped == 0 && ms < 10.5 * budget && !headset_late;
-          const int old_rate = rate;
-          // Sharpness first: too late, fewer pictures (to 30 a second) before
-          // a lower resolution; well in time, the chosen resolution again
-          // before more pictures (20 a second only below the lowest one).
-          if (settle) {
-            --settle;
-          } else if (late && (rate < 2 || (xr_scale <= floor && rate < kRates - 1))) {
-            ++rate;
-            if (since_up <= 6) up_wait = std::min(up_wait * 2, 60u);
-            in_time = 0;
-          } else if (late && xr_scale > floor) {
-            next = std::max(floor, xr_scale - 0.25f);
-            if (since_up <= 6) up_wait = std::min(up_wait * 2, 60u);
-            in_time = 0;
-          } else if (well_in_time && (rate > 0 || xr_scale < top)) {
-            if (++in_time >= up_wait) {
-              if (rate > 2) --rate;  // 30 a second again before more resolution
-              else if (xr_scale < top) next = std::min(top, xr_scale + 0.25f);
-              else --rate;
-              in_time = 0, since_up = 0;
-            }
-          } else {
-            in_time = 0;
-          }
-          if (rate != old_rate) {
-            settle = 1;
-            credit = 0;
-            std::fprintf(stderr, "[video] drawing %d game pictures a second (%u of %u frames late, %.1f ms, headset %.0f fps; next step after %u s)\n",
-                         kRateFps[rate], skipped, frames, ms, static_cast<double>(headset_fps), up_wait);
-          }
-          if (next != xr_scale) settle = 1;
-          if (next != xr_scale) {
+          const float old_scale = xr_dynres.scale();
+          const int old_rate = xr_dynres.rate();
+          const char* why = "";
+          const double t = std::chrono::duration<double>(now.time_since_epoch()).count();
+          if (xr_dynres.judge(w, t, &why)) {
             std::fprintf(stderr,
-                         "[video] dynamic resolution: %g -> %g (%u of %u frames skipped, %.1f ms, headset %.0f fps; next "
-                         "step up after %u s)\n",
-                         static_cast<double>(xr_scale), static_cast<double>(next), skipped, frames, ms,
-                         static_cast<double>(headset_fps), up_wait);
-            xr_scale = next;
-            renderer.set_scale(next);
+                         "[video] headset: %gx at %d pictures/s -> %gx at %d (%s: GPU %.2f ms + compositor %.2f ms of "
+                         "%.2f, load %.0f %%, busy %.0f %%; %u of %u frames skipped, %.1f ms; headset %.0f fps)\n",
+                         static_cast<double>(old_scale), XrDynres::kRateFps[old_rate],
+                         static_cast<double>(xr_dynres.scale()), XrDynres::kRateFps[xr_dynres.rate()], why,
+                         static_cast<double>(w.app_ms), static_cast<double>(w.compositor_ms),
+                         1000.0 / static_cast<double>(w.refresh), static_cast<double>(xr_dynres.load()) * 100.0,
+                         static_cast<double>(w.utilization) * 100.0, skipped, frames, w.drawn_ms,
+                         static_cast<double>(w.headset_fps));
+            if (xr_dynres.rate() != old_rate) credit = 0;
+            if (xr_dynres.scale() != xr_scale) {
+              xr_scale = xr_dynres.scale();
+              renderer.set_scale(xr_scale);
+            }
+          }
+          if (now >= next_log) {
+            next_log = now + std::chrono::seconds(10);
+            std::fprintf(stderr,
+                         "[video] headset: %gx (top %gx, %gx before fewer pictures) at %d pictures/s; GPU %.2f ms + "
+                         "compositor %.2f ms of %.2f (load %.0f %%), busy %.0f %%; %u of %u frames skipped; headset "
+                         "%.0f fps\n",
+                         static_cast<double>(xr_dynres.scale()), static_cast<double>(xr_dynres.top()),
+                         static_cast<double>(xr_dynres.trim()), XrDynres::kRateFps[xr_dynres.rate()],
+                         static_cast<double>(w.app_ms), static_cast<double>(w.compositor_ms),
+                         1000.0 / static_cast<double>(w.refresh), static_cast<double>(xr_dynres.load()) * 100.0,
+                         static_cast<double>(w.utilization) * 100.0, skipped, frames,
+                         static_cast<double>(w.headset_fps));
           }
           frames = skipped = 0;
           drawn_ns = 0;
+          gpu_readings = 0;
+          gpu_app = gpu_compositor = gpu_util = 0.0f;
         }
       }
       if (frame->xfb) {
@@ -1432,13 +1446,15 @@ int run(const Game& game, int argc, char** argv) {
           next_memory_log = std::chrono::steady_clock::now() + std::chrono::seconds(5);
           std::fprintf(stderr,
                        "[memory] textures %u (%.1f MB), pooled %u (%.1f MB), pipelines %u; frame: %zu draws, %zu clears, "
-                       "%zu copies, %zu readbacks, %zu vertices, scale %g, render %.1f ms, specialised %u (%u queued), skipped %llu\n",
+                       "%zu copies, %zu readbacks, %zu vertices, scale %g, render %.1f ms, specialised %u (%u queued), skipped %llu, "
+                       "not shown %llu\n",
                        renderer.live_textures(), renderer.live_texture_bytes() / 1048576.0,
                        renderer.pooled_textures(), renderer.pooled_texture_bytes() / 1048576.0,
                        renderer.live_pipelines(), frame->draws.size(), frame->clears.size(), frame->copies.size(),
                        frame->readbacks.size(), frame->vertices.size(), static_cast<double>(renderer.scale()), render_ns / 1e6,
                        renderer.specialised_ready(), renderer.specialised_queued(),
-                       static_cast<unsigned long long>(renderer.frames_skipped()));
+                       static_cast<unsigned long long>(renderer.frames_skipped()),
+                       static_cast<unsigned long long>(renderer.xr_shared_dropped()));
           // Where the time goes: the game's pictures against its retraces
           // (fewer: the emulated CPU is behind, or the game itself draws at
           // half rate), and the render thread's share drawing and waiting.

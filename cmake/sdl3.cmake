@@ -27,4 +27,9 @@ if(NOT SDL3_FOUND)
   # The Vulkan pipelines kept on disk (cmake/sdl3_pipeline_cache.cmake).
   set(SDL3_VULKAN_SOURCE "${sdl3_SOURCE_DIR}/src/gpu/vulkan/SDL_gpu_vulkan.c")
   include(${CMAKE_CURRENT_LIST_DIR}/sdl3_pipeline_cache.cmake)
+  # The headset: textures on AHardwareBuffers (cmake/sdl3_ahb.cmake), the
+  # eyes' pictures shared with the OpenXR layer's GLES without a copy.
+  if(ANDROID)
+    include(${CMAKE_CURRENT_LIST_DIR}/sdl3_ahb.cmake)
+  endif()
 endif()

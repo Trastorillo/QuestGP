@@ -82,4 +82,5 @@ screen_height = 0      ; metres above (or below, negative) eye height
 refresh = 90           ; Hz: 72, 80, 90 or 120 (the game runs at 60: 120 is the smoothest)
 wheel_degrees = 75     ; how far the hands turn the wheel for full lock
 xr = 1                 ; 0: no headset layer (plain Android window)
+zero_copy = 1          ; 0: the headset's pictures read back through the CPU (1.3's way), if sharing them misbehaves
 ```

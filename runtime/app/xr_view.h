@@ -44,8 +44,23 @@ struct OpengpXrEyes {
   float window_half_width;// its half width (metres)
 };
 
+// The headset's GPU (XR_META_performance_metrics, the runtime's own
+// counters), for the dynamic resolution: the latest values, read by the
+// layer's thread every 100 ms.
+struct OpengpXrGpu {
+  unsigned serial;       // a new number with each new reading (0: none yet)
+  float app_ms;          // the app's GPU time per headset frame (both its contexts' work: the game's and the layer's)
+  float compositor_ms;   // the compositor's GPU time per headset frame
+  float utilization;     // the GPU's busy share (0..1), -1 if unknown
+  float refresh;         // the headset's refresh rate (Hz)
+  float gpu_level;       // the runtime's GPU level counter if it has one (-1 unknown)
+  float recommended;     // XR_META_recommended_layer_resolution: the eyes' recommended width over the full one (-1 none)
+};
+
 // False without the headset layer.
 bool opengp_xr_get_view(OpengpXrView* out);
+// False until the runtime's counters have given a reading.
+bool opengp_xr_gpu(OpengpXrGpu* out);
 // The latest eyes (false until the session runs).
 bool opengp_xr_eyes(OpengpXrEyes* out);
 // Applies (the screen and the refresh rate at once) and saves to xr.ini soon.

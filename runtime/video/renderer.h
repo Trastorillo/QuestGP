@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "gx/frame.h"
+#include "video/xr_shared.h"
 
 struct SDL_Window;
 struct SDL_GPUDevice;
@@ -145,6 +146,16 @@ class Renderer {
   // the same tag.
   using XrDepthSink = void (*)(const u16* depth, u32 width, u32 height, unsigned tag);
   void set_xr_depth_output(XrDepthSink sink) { xr_depth_sink_ = sink; }
+  // The headset without the read back (Android; video/xr_shared.h): set
+  // before init() as well as set_xr_output, the pictures and their depth go
+  // to `sink` in AHardwareBuffers, not read back to the CPU. init() falls
+  // back to the read back (set_xr_output's sinks) if the device cannot share
+  // its images; xr_shared() then says false.
+  using XrSharedSink = void (*)(const XrSharedPicture* picture);
+  void set_xr_shared_output(XrSharedSink sink) { xr_shared_sink_ = sink; }
+  bool xr_shared() const { return xr_shared_; }
+  // Pictures drawn but not handed over: every slot was still the layer's.
+  u64 xr_shared_dropped() const { return xr_shared_dropped_; }
   void set_eye_depth(bool on) { eye_depth_want_ = on; }
   // Hands a finished headset picture to the sink (the main loop, between
   // frames: the last one before the game paused is not held back).
@@ -399,6 +410,16 @@ class Renderer {
   bool last_stereo_ = false;
   struct XrSlot {
     SDL_GPUTransferBuffer* transfer = nullptr;
+    // The shared pictures' (xr_shared_): the eyes', the menu's and the
+    // depth's buffers and their textures; `busy` while not the renderer's.
+    void* color_buffer[3] = {};
+    SDL_GPUTexture* color[3] = {};
+    u64 color_id[3] = {};
+    u32 eye_w[2] = {}, eye_h[2] = {};
+    void* depth_buffer[2] = {};
+    SDL_GPUTexture* depth_texture[2] = {};
+    u64 depth_id[2] = {};
+    std::atomic<int> busy{0};
     std::shared_ptr<SDL_GPUFence> fence;
     u64 serial = 0;
     bool stereo = false;
@@ -408,9 +429,23 @@ class Renderer {
     SDL_GPUTransferBuffer* depth_transfer = nullptr;
     bool depth = false;
   };
-  static constexpr int kXrSlots = 4;
+  // The read back's slots (4), or the shared pictures' (6, and a seventh
+  // drawn into when all six are the layer's: that picture is not shown).
+  static constexpr int kXrSlots = 7;
+  static constexpr int kXrReadbackSlots = 4, kXrSharedSlots = 6;
+  int xr_slot_count_ = kXrReadbackSlots;
   XrSlot xr_slots_[kXrSlots];
   int xr_next_ = 0, xr_recorded_ = -1;
+  XrSharedSink xr_shared_sink_ = nullptr;
+  bool xr_shared_ = false;
+  int xr_open_ = -1;  // the shared slot this frame draws into
+  u64 xr_shared_dropped_ = 0;
+  u64 xr_shared_ids_ = 0;
+  bool xr_shared_init();
+  void xr_shared_release();
+  void xr_open_slot();
+  bool xr_eye_buffer(XrSlot& slot, int eye, u32 width, u32 height);
+  bool xr_make_buffer(u32 width, u32 height, bool depth, void** buffer, SDL_GPUTexture** texture);
   u64 xr_serial_ = 0;
   // Without a window's swapchain nothing holds the CPU back: the last
   // frames' fences, waited for to keep at most this many in flight.

@@ -15,6 +15,9 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #endif
+#ifdef __ANDROID__
+#include <android/hardware_buffer.h>
+#endif
 
 #include "gx/frontend.h"
 #include "os/activity.h"
@@ -178,11 +181,19 @@ Renderer::~Renderer() {
   if (window_) SDL_ReleaseWindowFromGPUDevice(device_, window_);
   if (xr_sink_) {
     xr_deliver(true);
-    for (XrSlot& slot : xr_slots_)
+    for (XrSlot& slot : xr_slots_) {
       if (slot.transfer) SDL_ReleaseGPUTransferBuffer(device_, slot.transfer);
-    if (xr_texture_) SDL_ReleaseGPUTexture(device_, xr_texture_);
-    if (xr_texture_right_) SDL_ReleaseGPUTexture(device_, xr_texture_right_);
-    if (xr_menu_texture_) SDL_ReleaseGPUTexture(device_, xr_menu_texture_);
+      if (slot.depth_transfer) SDL_ReleaseGPUTransferBuffer(device_, slot.depth_transfer);
+    }
+    if (xr_shared_) {
+      xr_shared_release();
+    } else {
+      if (xr_texture_) SDL_ReleaseGPUTexture(device_, xr_texture_);
+      if (xr_texture_right_) SDL_ReleaseGPUTexture(device_, xr_texture_right_);
+      if (xr_menu_texture_) SDL_ReleaseGPUTexture(device_, xr_menu_texture_);
+      for (SDL_GPUTexture* t : xr_depth_)
+        if (t) SDL_ReleaseGPUTexture(device_, t);
+    }
     if (xr_left_xfb_) SDL_ReleaseGPUTexture(device_, xr_left_xfb_);
   }
   SDL_DestroyGPUDevice(device_);
@@ -230,7 +241,32 @@ bool Renderer::init(SDL_Window* window, float scale, std::string* error) {
 #ifdef OPENGP_METAL_SHADERS
   formats |= SDL_GPU_SHADERFORMAT_MSL;
 #endif
-  device_ = SDL_CreateGPUDevice(formats, debug, nullptr);
+  // The headset (Android): a device that can draw into AHardwareBuffers
+  // (set_xr_shared_output), Vulkan 1.1 with the extension; if the GPU or
+  // the driver refuses, the usual device and the pictures read back.
+  bool can_share = false;
+#ifdef __ANDROID__
+  if (xr_sink_ && xr_shared_sink_) {
+    static const char* extensions[] = {"VK_ANDROID_external_memory_android_hardware_buffer",
+                                       "VK_EXT_queue_family_foreign"};
+    SDL_GPUVulkanOptions vulkan{};
+    vulkan.vulkan_api_version = (1u << 22) | (1u << 12);  // VK_MAKE_VERSION(1, 1, 0)
+    vulkan.device_extension_count = 2;
+    vulkan.device_extension_names = extensions;
+    const SDL_PropertiesID props = SDL_CreateProperties();
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_SHADERS_SPIRV_BOOLEAN, true);
+    SDL_SetBooleanProperty(props, SDL_PROP_GPU_DEVICE_CREATE_DEBUGMODE_BOOLEAN, debug);
+    SDL_SetStringProperty(props, SDL_PROP_GPU_DEVICE_CREATE_NAME_STRING, "vulkan");
+    SDL_SetPointerProperty(props, SDL_PROP_GPU_DEVICE_CREATE_VULKAN_OPTIONS_POINTER, &vulkan);
+    device_ = SDL_CreateGPUDeviceWithProperties(props);
+    SDL_DestroyProperties(props);
+    can_share = device_ != nullptr;
+    if (!device_)
+      std::fprintf(stderr, "[video] no Vulkan device that shares its images (%s): the headset's pictures are read back\n",
+                   SDL_GetError());
+  }
+#endif
+  if (!device_) device_ = SDL_CreateGPUDevice(formats, debug, nullptr);
   if (!device_) {
     *error = std::string("could not create a GPU device (Vulkan or Metal is required): ") + SDL_GetError();
     return false;
@@ -244,7 +280,17 @@ bool Renderer::init(SDL_Window* window, float scale, std::string* error) {
     window_ = window;
     SDL_SetGPUSwapchainParameters(device_, window_, SDL_GPU_SWAPCHAINCOMPOSITION_SDR, SDL_GPU_PRESENTMODE_VSYNC);
   }
-  if (xr_sink_) {
+  if (xr_sink_ && can_share) {
+    xr_shared_ = xr_shared_init();
+    if (xr_shared_) {
+      xr_slot_count_ = kXrSlots;
+      std::fprintf(stderr, "[video] the headset's pictures go to it in AHardwareBuffers (%d slots), not read back\n",
+                   kXrSharedSlots);
+    } else {
+      std::fprintf(stderr, "[video] the headset's pictures cannot be shared (%s): read back instead\n", SDL_GetError());
+    }
+  }
+  if (xr_sink_ && !xr_shared_) {
     SDL_GPUTextureCreateInfo t{};
     t.type = SDL_GPU_TEXTURETYPE_2D;
     t.format = kColorFormat;
@@ -257,7 +303,7 @@ bool Renderer::init(SDL_Window* window, float scale, std::string* error) {
     xr_texture_right_ = SDL_CreateGPUTexture(device_, &t);
     xr_menu_texture_ = SDL_CreateGPUTexture(device_, &t);
     SDL_GPUTransferBufferCreateInfo info{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 3 * xr_width_ * xr_height_ * 4, 0};
-    for (XrSlot& slot : xr_slots_) slot.transfer = SDL_CreateGPUTransferBuffer(device_, &info);
+    for (int i = 0; i < xr_slot_count_; ++i) xr_slots_[i].transfer = SDL_CreateGPUTransferBuffer(device_, &info);
     // The eyes' depth (set_xr_depth_output): half size, half floats.
     t.format = SDL_GPU_TEXTUREFORMAT_R16_FLOAT;
     t.width = xr_width_ / 2;
@@ -265,8 +311,8 @@ bool Renderer::init(SDL_Window* window, float scale, std::string* error) {
     xr_depth_[0] = SDL_CreateGPUTexture(device_, &t);
     xr_depth_[1] = SDL_CreateGPUTexture(device_, &t);
     SDL_GPUTransferBufferCreateInfo dinfo{SDL_GPU_TRANSFERBUFFERUSAGE_DOWNLOAD, 2 * (xr_width_ / 2) * (xr_height_ / 2) * 2, 0};
-    for (XrSlot& slot : xr_slots_) slot.depth_transfer = SDL_CreateGPUTransferBuffer(device_, &dinfo);
-    if (!xr_texture_ || !xr_texture_right_ || !xr_menu_texture_ || !xr_slots_[kXrSlots - 1].transfer) {
+    for (int i = 0; i < xr_slot_count_; ++i) xr_slots_[i].depth_transfer = SDL_CreateGPUTransferBuffer(device_, &dinfo);
+    if (!xr_texture_ || !xr_texture_right_ || !xr_menu_texture_ || !xr_slots_[xr_slot_count_ - 1].transfer) {
       *error = std::string("could not create the headset's image: ") + SDL_GetError();
       return false;
     }
@@ -331,7 +377,11 @@ bool Renderer::init(SDL_Window* window, float scale, std::string* error) {
   else if (xr_sink_) present_pipeline_ = fullscreen_pipeline(blit_fs_, kColorFormat);
   read_color_pipeline_ = fullscreen_pipeline(sample_fs_, kColorFormat);
   read_depth_pipeline_ = fullscreen_pipeline(sample_fs_, SDL_GPU_TEXTUREFORMAT_R32_FLOAT);
-  if (xr_sink_) eyez_pipeline_ = fullscreen_pipeline(blit_fs_, SDL_GPU_TEXTUREFORMAT_R16_FLOAT);
+  // The eyes' depth: half floats; the shared pictures' in four channels (no
+  // AHardwareBuffer format has one), the red one read.
+  if (xr_sink_)
+    eyez_pipeline_ = fullscreen_pipeline(
+        blit_fs_, xr_shared_ ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : SDL_GPU_TEXTUREFORMAT_R16_FLOAT);
   if (!copy_pipeline_ || !capture_pipeline_ || ((window_ || xr_sink_) && !present_pipeline_) || !read_color_pipeline_ ||
       !read_depth_pipeline_) {
     *error = std::string("could not create pipelines: ") + SDL_GetError();
@@ -1177,7 +1227,26 @@ void Renderer::copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c) {
 void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect, int eye, bool last) {
   SDL_GPUTexture* swapchain = nullptr;
   Uint32 sw = 0, sh = 0;
-  if (xr_sink_) {
+  if (xr_shared_) {
+    // The shared pictures: this frame's slot, the eye's buffer the size of
+    // what it shows (the immersive eyes at the size they were drawn: on this
+    // tiled GPU a larger target is loaded and stored whole by every pass).
+    xr_open_slot();
+    XrSlot& slot = xr_slots_[xr_open_];
+    const int e = eye > 0 ? 1 : 0;
+    u32 tw = xr_width_, th = xr_height_;
+    if (xfb && immersive_frame_ && eye != 0 && !xr_window_ && xfb->width >= 64 && xfb->height >= 64 &&
+        xfb->width <= xr_width_ && xfb->height <= xr_height_) {
+      tw = xfb->width;
+      th = xfb->height;
+    }
+    if (!xr_eye_buffer(slot, e, tw, th) && !xr_eye_buffer(slot, e, xr_width_, xr_height_)) return;
+    xr_texture_ = slot.color[0];
+    xr_texture_right_ = slot.color[1];
+    swapchain = slot.color[e];
+    sw = slot.eye_w[e];
+    sh = slot.eye_h[e];
+  } else if (xr_sink_) {
     swapchain = eye > 0 ? xr_texture_right_ : xr_texture_;
     sw = xr_width_;
     sh = xr_height_;
@@ -1253,6 +1322,23 @@ void Renderer::present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspe
 }
 
 void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
+  if (xr_shared_) {
+    // Nothing to copy: the picture is in the slot's buffers; it goes to the
+    // layer when the GPU has drawn it (xr_deliver).
+    if (xr_open_ < 0) return;
+    if (xr_recorded_ >= 0 && xr_recorded_ != xr_open_) xr_slots_[xr_recorded_].busy.store(0);  // never fenced
+    XrSlot& slot = xr_slots_[xr_open_];
+    slot.depth = xr_depth_frame_ && xr_tag_frame_;
+    xr_depth_frame_ = false;
+    slot.stereo = xr_stereo_frame_;
+    slot.menu = xr_menu_frame_;
+    slot.tag = xr_tag_frame_;
+    xr_used_w_frame_ = xr_used_h_frame_ = 0;
+    slot.serial = ++xr_serial_;
+    xr_recorded_ = xr_open_;
+    xr_open_ = -1;
+    return;
+  }
   // The slot's previous download, if it is still in flight, goes first.
   XrSlot& slot = xr_slots_[xr_next_];
   if (slot.fence) {
@@ -1298,7 +1384,7 @@ void Renderer::xr_download(SDL_GPUCommandBuffer* cmd) {
   xr_used_w_frame_ = xr_used_h_frame_ = 0;
   slot.serial = ++xr_serial_;
   xr_recorded_ = xr_next_;
-  xr_next_ = (xr_next_ + 1) % kXrSlots;
+  xr_next_ = (xr_next_ + 1) % xr_slot_count_;
 }
 
 void Renderer::xr_fenced(std::shared_ptr<SDL_GPUFence> fence) {
@@ -1316,9 +1402,41 @@ void Renderer::xr_deliver(bool wait_all) {
     if (wait_all) SDL_WaitForGPUFences(device_, true, &raw, 1);
     else if (!SDL_QueryGPUFence(device_, raw)) continue;
     slot.fence.reset();
-    if (!newest || slot.serial > newest->serial) newest = &slot;
+    // The shared pictures: the scratch slot's is not shown, and those older
+    // than the newest are never handed over (drawn into again).
+    if (xr_shared_ && &slot == &xr_slots_[kXrSharedSlots]) continue;
+    if (!newest || slot.serial > newest->serial) {
+      if (newest && xr_shared_) newest->busy.store(0);
+      newest = &slot;
+    } else if (xr_shared_) {
+      slot.busy.store(0);
+    }
   }
   if (!newest) return;
+  if (xr_shared_) {
+    XrSharedPicture p;
+    p.slot = static_cast<int>(newest - xr_slots_);
+    for (int i = 0; i < 3; ++i) {
+      p.color[i] = newest->color_buffer[i];
+      p.color_id[i] = newest->color_id[i];
+    }
+    for (int e = 0; e < 2; ++e) {
+      p.eye_width[e] = newest->eye_w[e];
+      p.eye_height[e] = newest->eye_h[e];
+      p.depth[e] = newest->depth && xr_depth_sink_ ? newest->depth_buffer[e] : nullptr;
+      p.depth_id[e] = newest->depth_id[e];
+    }
+    p.panel_width = xr_width_;
+    p.panel_height = xr_height_;
+    p.depth_width = xr_width_ / 2;
+    p.depth_height = xr_height_ / 2;
+    p.stereo = newest->stereo;
+    p.menu = newest->menu;
+    p.tag = newest->tag;
+    p.busy = &newest->busy;
+    xr_shared_sink_(&p);
+    return;
+  }
   if (newest->depth && xr_depth_sink_) {
     if (const void* p = SDL_MapGPUTransferBuffer(device_, newest->depth_transfer, false)) {
       xr_depth_sink_(static_cast<const u16*>(p), 2 * (xr_width_ / 2), xr_height_ / 2, newest->tag);
@@ -1333,9 +1451,148 @@ void Renderer::xr_deliver(bool wait_all) {
   }
 }
 
+// ---- The headset's shared pictures (video/xr_shared.h) ----------------------------------------
+
+bool Renderer::xr_make_buffer(u32 width, u32 height, bool depth, void** buffer, SDL_GPUTexture** texture) {
+#ifdef __ANDROID__
+  AHardwareBuffer_Desc d{};
+  d.width = width;
+  d.height = height;
+  d.layers = 1;
+  d.format = depth ? AHARDWAREBUFFER_FORMAT_R16G16B16A16_FLOAT : AHARDWAREBUFFER_FORMAT_R8G8B8A8_UNORM;
+  d.usage = AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE;
+  AHardwareBuffer* b = nullptr;
+  if (AHardwareBuffer_allocate(&d, &b) != 0 || !b) {
+    SDL_SetError("AHardwareBuffer_allocate %ux%u failed", width, height);
+    return false;
+  }
+  SDL_GPUTextureCreateInfo t{};
+  t.type = SDL_GPU_TEXTURETYPE_2D;
+  t.format = depth ? SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT : kColorFormat;
+  t.usage = SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_SAMPLER;
+  t.width = width;
+  t.height = height;
+  t.layer_count_or_depth = 1;
+  t.num_levels = 1;
+  // cmake/sdl3_ahb.cmake: the texture's image on the buffer's memory.
+  t.props = SDL_CreateProperties();
+  SDL_SetPointerProperty(t.props, "SDL.gpu.texture.create.android.hardware_buffer", b);
+  SDL_GPUTexture* tex = SDL_CreateGPUTexture(device_, &t);
+  SDL_DestroyProperties(t.props);
+  if (!tex) {
+    AHardwareBuffer_release(b);
+    return false;
+  }
+  *buffer = b;
+  *texture = tex;
+  return true;
+#else
+  (void)width, (void)height, (void)depth, (void)buffer, (void)texture;
+  SDL_SetError("no AHardwareBuffers here");
+  return false;
+#endif
+}
+
+namespace {
+void release_buffer(SDL_GPUDevice* device, void*& buffer, SDL_GPUTexture*& texture) {
+  if (texture) SDL_ReleaseGPUTexture(device, texture);
+#ifdef __ANDROID__
+  // The texture's image holds its own reference to the memory (Vulkan's
+  // import), the layer's EGLImages theirs.
+  if (buffer) AHardwareBuffer_release(static_cast<AHardwareBuffer*>(buffer));
+#endif
+  buffer = nullptr;
+  texture = nullptr;
+}
+}  // namespace
+
+bool Renderer::xr_shared_init() {
+  for (XrSlot& slot : xr_slots_) {
+    bool ok = true;
+    for (int i = 0; i < 3 && ok; ++i) {
+      ok = xr_make_buffer(xr_width_, xr_height_, false, &slot.color_buffer[i], &slot.color[i]);
+      slot.color_id[i] = ++xr_shared_ids_;
+    }
+    for (int e = 0; e < 2 && ok; ++e) {
+      slot.eye_w[e] = xr_width_;
+      slot.eye_h[e] = xr_height_;
+      ok = xr_make_buffer(xr_width_ / 2, xr_height_ / 2, true, &slot.depth_buffer[e], &slot.depth_texture[e]);
+      slot.depth_id[e] = ++xr_shared_ids_;
+    }
+    if (!ok) {
+      xr_shared_release();
+      return false;
+    }
+  }
+  // Something to point at before the first frame (render() looks at them).
+  xr_texture_ = xr_slots_[0].color[0];
+  xr_texture_right_ = xr_slots_[0].color[1];
+  xr_menu_texture_ = xr_slots_[0].color[2];
+  xr_depth_[0] = xr_slots_[0].depth_texture[0];
+  xr_depth_[1] = xr_slots_[0].depth_texture[1];
+  return true;
+}
+
+void Renderer::xr_shared_release() {
+  for (XrSlot& slot : xr_slots_) {
+    for (int i = 0; i < 3; ++i) release_buffer(device_, slot.color_buffer[i], slot.color[i]);
+    for (int e = 0; e < 2; ++e) release_buffer(device_, slot.depth_buffer[e], slot.depth_texture[e]);
+  }
+  xr_texture_ = xr_texture_right_ = xr_menu_texture_ = nullptr;
+  xr_depth_[0] = xr_depth_[1] = nullptr;
+}
+
+// The eye's buffer at `width` x `height`: made again when its size changes
+// (the dynamic resolution; the slot is the renderer's, nothing reads it).
+bool Renderer::xr_eye_buffer(XrSlot& slot, int eye, u32 width, u32 height) {
+  if (slot.color[eye] && slot.eye_w[eye] == width && slot.eye_h[eye] == height) return true;
+  release_buffer(device_, slot.color_buffer[eye], slot.color[eye]);
+  slot.eye_w[eye] = slot.eye_h[eye] = 0;
+  if (!xr_make_buffer(width, height, false, &slot.color_buffer[eye], &slot.color[eye])) return false;
+  slot.eye_w[eye] = width;
+  slot.eye_h[eye] = height;
+  slot.color_id[eye] = ++xr_shared_ids_;
+  return true;
+}
+
+// This frame's slot, once: one the GPU and the layer are both done with.
+// None for 2 ms (the layer holds them all: it shows one, the GPU still reads
+// one or two it showed): the scratch slot, whose picture is not shown.
+void Renderer::xr_open_slot() {
+  if (xr_open_ >= 0) return;
+  const u64 start = now_ns();
+  for (;;) {
+    for (int k = 0; k < kXrSharedSlots && xr_open_ < 0; ++k) {
+      const int i = (xr_next_ + k) % kXrSharedSlots;
+      XrSlot& slot = xr_slots_[i];
+      if (slot.fence || i == xr_recorded_ || slot.busy.load(std::memory_order_acquire) != 0) continue;
+      slot.busy.store(1);
+      xr_open_ = i;
+      xr_next_ = (i + 1) % kXrSharedSlots;
+    }
+    if (xr_open_ >= 0) break;
+    xr_deliver(false);
+    if (now_ns() - start > 2'000'000) {
+      xr_open_ = kXrSharedSlots;
+      if (++xr_shared_dropped_ % 100 == 1)
+        std::fprintf(stderr, "[video] the headset held every picture: %llu not shown\n",
+                     static_cast<unsigned long long>(xr_shared_dropped_));
+      break;
+    }
+    SDL_DelayNS(200'000);
+  }
+  XrSlot& slot = xr_slots_[xr_open_];
+  xr_texture_ = slot.color[0];
+  xr_texture_right_ = slot.color[1];
+  xr_menu_texture_ = slot.color[2];
+  xr_depth_[0] = slot.depth_texture[0];
+  xr_depth_[1] = slot.depth_texture[1];
+}
+
 // The eye's depth (mrt_), after its pass: the EFB's second target over the
 // XFB copy's rectangle (what the eye's picture shows), at half size.
 void Renderer::eye_depth(SDL_GPUCommandBuffer* cmd, int eye) {
+  if (xr_shared_) xr_open_slot();
   SDL_GPUColorTargetInfo target{};
   target.texture = xr_depth_[eye > 0 ? 1 : 0];
   target.load_op = SDL_GPU_LOADOP_DONT_CARE;

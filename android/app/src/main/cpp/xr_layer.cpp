@@ -3,11 +3,23 @@
 // OpenGP Quest's headset layer: the game on a giant screen in front of the
 // player (an OpenXR quad layer) and the Touch controllers as a gamepad.
 //
-// - The renderer presents each frame into an off-screen image and reads it
-//   back (video::Renderer::set_xr_output); opengp_xr_frame() takes the pixels
-//   on the render thread. This layer's own thread runs the OpenXR session
-//   with its own GLES context, uploads the newest picture into its swapchain
-//   and shows it at the headset's refresh rate (72/80/90/120 Hz).
+// - The renderer presents each frame into AHardwareBuffers shared with this
+//   layer (1.4, video/xr_shared.h: its Vulkan textures are made on their
+//   memory, cmake/sdl3_ahb.cmake); opengp_xr_shared_frame() takes them on the
+//   render thread once the GPU has drawn them. This layer's own thread runs
+//   the OpenXR session with its own GLES context, samples the newest through
+//   EGLImages (eglGetNativeClientBufferANDROID, glEGLImageTargetTexture2DOES),
+//   copies or reprojects it into its swapchain and shows it at the headset's
+//   refresh rate (72/80/90/120 Hz); a GL fence after the last read hands the
+//   buffers back. Nothing goes through the CPU. Without the import (xr.ini
+//   zero_copy = 0, or the device or the driver cannot), the renderer reads
+//   each picture back (video::Renderer::set_xr_output) and opengp_xr_frame()
+//   takes the pixels, uploaded here with glTexSubImage2D, as before 1.4.
+// - The dynamic resolution (runtime/app/launcher.cpp) reads the runtime's
+//   GPU counters from here (XR_META_performance_metrics, opengp_xr_gpu), and
+//   each frame asks the runtime's recommended resolution for the eyes' layer
+//   (XR_META_recommended_layer_resolution: logged, not followed; asking it
+//   is what lets the system give the GPU its top level).
 // - The controllers drive an SDL virtual gamepad, so OpenGP's own gamepad
 //   bindings apply (user/controls.toml) and the menu works with them:
 //     right trigger: accelerate      left trigger: brake
@@ -35,8 +47,11 @@
 // right grip + right stick click: 3D on or off.
 
 #include <EGL/egl.h>
+#include <EGL/eglext.h>
 #include <GLES3/gl3.h>
+#include <GLES2/gl2ext.h>  // after gl3.h, which defines its types
 #include <SDL3/SDL.h>
+#include <android/hardware_buffer.h>
 #include <android/log.h>
 #include <jni.h>
 
@@ -46,6 +61,7 @@
 #include <openxr/openxr_platform.h>
 
 #include "app/xr_view.h"
+#include "video/xr_shared.h"
 #include "game_select.h"
 #include "reproj.h"
 
@@ -101,6 +117,7 @@ struct Config {
   float diorama_x = 0.0f, diorama_y = -0.35f, diorama_z = -0.7f;
   int backdrop = 0;  // 0 the room, 1 the virtual room, 2 dark (OpengpXrView::backdrop)
   bool cpu_boost = false;  // the CPU at its boost level (faster, hotter)
+  bool zero_copy = true;   // the pictures shared in AHardwareBuffers (0: read back by the CPU, as before 1.4)
   bool enabled = true;
 };
 
@@ -144,6 +161,7 @@ Config read_config(const std::string& path) {
     else if (key == "diorama_y") c.diorama_y = std::clamp(v, -5.0f, 5.0f);
     else if (key == "diorama_z") c.diorama_z = std::clamp(v, -5.0f, 5.0f);
     else if (key == "cpu_boost") c.cpu_boost = v != 0.0f;
+    else if (key == "zero_copy") c.zero_copy = v != 0.0f;
     else if (key == "stereo_depth" && v > 0) c.stereo_depth = std::clamp(v, 0.5f, 5.0f);
   }
   return c;
@@ -165,6 +183,42 @@ std::vector<uint16_t> g_depth_write, g_depth_ready, g_depth_upload;
 unsigned g_depth_write_tag = 0, g_depth_ready_tag = 0, g_depth_upload_tag = 0;
 unsigned g_depth_w = 0, g_depth_h = 0;
 bool g_reproj_ok = false;  // the layer's thread: reproj::init succeeded
+
+// The shared pictures (video/xr_shared.h): the newest handed over and not
+// yet taken (opengp_xr_shared_frame, under g_frame_mutex), the one shown (the
+// reprojection reads it at every headset frame) and those the GPU may still
+// be reading (each with a fence after its last read; then handed back).
+video::XrSharedPicture g_shared_ready;
+bool g_shared_new = false;
+video::XrSharedPicture g_shared_shown;  // the layer's thread
+struct Retiring {
+  std::atomic<int>* busy;
+  GLsync fence;
+};
+std::vector<Retiring> g_retiring;
+// The buffers as GL textures, per slot: the three colours and two depths,
+// imported again when the renderer makes a slot's buffer again.
+struct Import {
+  uint64_t id = 0;
+  EGLImageKHR image = EGL_NO_IMAGE_KHR;
+  GLuint texture = 0;
+};
+constexpr int kImportSlots = 8;
+Import g_imports[kImportSlots][5];
+unsigned g_imported = 0;
+struct SharedGl {
+  PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC client_buffer = nullptr;
+  PFNEGLCREATEIMAGEKHRPROC create_image = nullptr;
+  PFNEGLDESTROYIMAGEKHRPROC destroy_image = nullptr;
+  PFNGLEGLIMAGETARGETTEXTURE2DOESPROC image_target = nullptr;
+  bool ok = false;
+};
+SharedGl g_sgl;
+std::atomic<unsigned> g_shared_pictures{0};  // the 10 s log: shared pictures shown
+
+// The runtime's GPU counters (opengp_xr_gpu).
+std::mutex g_gpu_mutex;
+OpengpXrGpu g_gpu{0, 0.0f, 0.0f, -1.0f, 0.0f, -1.0f, -1.0f};
 
 // The immersive mode's eyes: the poses and fields each frame was drawn for,
 // by tag (the latest few), so that the picture is shown with its own.
@@ -332,6 +386,18 @@ struct Xr {
   PFN_xrEnumerateDisplayRefreshRatesFB enumerate_refresh = nullptr;
   PFN_xrPerfSettingsSetPerformanceLevelEXT perf_level = nullptr;
   bool has_refresh = false, has_perf = false;
+  bool swapchain_srgb = false;  // the screen's swapchain encodes what is written (GL_SRGB8_ALPHA8)
+
+  // XR_META_performance_metrics: the app's and the compositor's GPU time and
+  // the GPU's utilization, for the dynamic resolution.
+  bool has_metrics = false;
+  PFN_xrEnumeratePerformanceMetricsCounterPathsMETA enumerate_counters = nullptr;
+  PFN_xrSetPerformanceMetricsStateMETA set_metrics = nullptr;
+  PFN_xrQueryPerformanceMetricsCounterMETA query_counter = nullptr;
+  XrPath app_gpu = XR_NULL_PATH, compositor_gpu = XR_NULL_PATH, gpu_util = XR_NULL_PATH, gpu_level = XR_NULL_PATH;
+  // XR_META_recommended_layer_resolution: asked each frame, logged.
+  bool has_recommended = false;
+  PFN_xrGetRecommendedLayerResolutionMETA recommended = nullptr;
 
   // The room around the screen (XR_FB_passthrough) while it is not the
   // immersive mode; paused in it (the cameras cost GPU time).
@@ -429,6 +495,12 @@ bool create_instance() {
   g_xr.has_layer_settings = has(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
   if (g_xr.has_layer_settings) exts.push_back(XR_FB_COMPOSITION_LAYER_SETTINGS_EXTENSION_NAME);
   XRLOG("compositor super sampling: %s", g_xr.has_layer_settings ? "yes" : "no");
+  g_xr.has_metrics = has(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+  if (g_xr.has_metrics) exts.push_back(XR_META_PERFORMANCE_METRICS_EXTENSION_NAME);
+  g_xr.has_recommended = has(XR_META_RECOMMENDED_LAYER_RESOLUTION_EXTENSION_NAME);
+  if (g_xr.has_recommended) exts.push_back(XR_META_RECOMMENDED_LAYER_RESOLUTION_EXTENSION_NAME);
+  XRLOG("GPU counters: %s; recommended layer resolution: %s", g_xr.has_metrics ? "yes" : "no",
+        g_xr.has_recommended ? "yes" : "no");
   g_xr.has_scene = has(XR_FB_SPATIAL_ENTITY_EXTENSION_NAME) && has(XR_FB_SPATIAL_ENTITY_QUERY_EXTENSION_NAME) &&
                    has(XR_FB_SCENE_EXTENSION_NAME);
   if (g_xr.has_scene) {
@@ -473,6 +545,20 @@ bool create_instance() {
   if (g_xr.has_perf)
     xrGetInstanceProcAddr(g_xr.instance, "xrPerfSettingsSetPerformanceLevelEXT",
                           reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.perf_level));
+  if (g_xr.has_metrics) {
+    xrGetInstanceProcAddr(g_xr.instance, "xrEnumeratePerformanceMetricsCounterPathsMETA",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.enumerate_counters));
+    xrGetInstanceProcAddr(g_xr.instance, "xrSetPerformanceMetricsStateMETA",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.set_metrics));
+    xrGetInstanceProcAddr(g_xr.instance, "xrQueryPerformanceMetricsCounterMETA",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.query_counter));
+    g_xr.has_metrics = g_xr.enumerate_counters && g_xr.set_metrics && g_xr.query_counter;
+  }
+  if (g_xr.has_recommended) {
+    xrGetInstanceProcAddr(g_xr.instance, "xrGetRecommendedLayerResolutionMETA",
+                          reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.recommended));
+    g_xr.has_recommended = g_xr.recommended != nullptr;
+  }
   if (g_xr.has_passthrough) {
     xrGetInstanceProcAddr(g_xr.instance, "xrCreatePassthroughFB",
                           reinterpret_cast<PFN_xrVoidFunction*>(&g_xr.create_passthrough));
@@ -818,14 +904,23 @@ void posters_load() {
 // upload_picture, with each new picture: the screens worth a poster (the
 // scene settled a while, OpenGP's menu not over it, not the immersive mode's
 // picture, not dark), once per session each, halved and kept.
-void poster_capture(const std::vector<unsigned char>& picture, unsigned panels, bool menu) {
-  if (menu || view_copy().backdrop != 1) return;
+// The poster this picture would be (-1: none wanted now).
+int poster_due(bool menu) {
+  if (menu || view_copy().backdrop != 1) return -1;
   const int scene = g_scene.load();
   const int slot = scene >= 1 && scene <= 4 ? scene - 1 : -1;  // Attract, Menus, Racing, Finished
-  if (slot < 0 || g_room.posters[slot].taken) return;
-  if (shown_mode(view_copy()) == 2) return;
+  if (slot < 0 || g_room.posters[slot].taken) return -1;
+  if (shown_mode(view_copy()) == 2) return -1;
   const unsigned long long settle = slot == 2 ? 8000 : 2500;
-  if (now_ms() - g_scene_since.load() < settle) return;
+  if (now_ms() - g_scene_since.load() < settle) return -1;
+  return slot;
+}
+
+void poster_keep(int slot, std::shared_ptr<std::vector<unsigned char>> px);
+
+void poster_capture(const std::vector<unsigned char>& picture, unsigned panels, bool menu) {
+  const int slot = poster_due(menu);
+  if (slot < 0) return;
   if (picture.size() < static_cast<size_t>(panels) * kWidth * kHeight * 4) return;
   auto px = std::make_shared<std::vector<unsigned char>>(static_cast<size_t>(kPosterW) * kPosterH * 4);
   const size_t stride = static_cast<size_t>(panels) * kWidth * 4;
@@ -839,9 +934,41 @@ void poster_capture(const std::vector<unsigned char>& picture, unsigned panels, 
         out[x * 4 + c] = static_cast<unsigned char>(
             (r0[x * 8 + c] + r0[x * 8 + 4 + c] + r1[x * 8 + c] + r1[x * 8 + 4 + c] + 2) / 4);
       out[x * 4 + 3] = 255;
-      sum += out[x * 4 + 1];
     }
   }
+  poster_keep(slot, px);
+}
+
+// A shared picture's poster: its first eye halved by the GPU into a texture
+// of the poster's size (rows from the bottom, as the read back's), read once.
+void poster_capture_shared(GLuint picture, bool menu) {
+  const int slot = poster_due(menu);
+  if (slot < 0 || !picture) return;
+  static GLuint tex = 0, fbo = 0;
+  if (!tex) {
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, kPosterW, kPosterH);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  }
+  reproj::copy_panel(tex, picture, 0, 0, kPosterW, kPosterH, true, false);
+  auto px = std::make_shared<std::vector<unsigned char>>(static_cast<size_t>(kPosterW) * kPosterH * 4);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  glPixelStorei(GL_PACK_ALIGNMENT, 4);
+  glReadPixels(0, 0, kPosterW, kPosterH, GL_RGBA, GL_UNSIGNED_BYTE, px->data());
+  glBindFramebuffer(GL_FRAMEBUFFER, 0);
+  for (size_t i = 3; i < px->size(); i += 4) (*px)[i] = 255;
+  poster_keep(slot, px);
+}
+
+// The poster kept (shown, and saved for the next sessions), unless dark.
+void poster_keep(int slot, std::shared_ptr<std::vector<unsigned char>> px) {
+  unsigned long long sum = 0;
+  for (size_t i = 1; i < px->size(); i += 4) sum += (*px)[i];
   if (sum / (static_cast<unsigned long long>(kPosterW) * kPosterH) < 24) return;  // dark: a fade
   const float aspect = g_picture_aspect.load();
   poster_upload(slot, px->data(), aspect);
@@ -1103,7 +1230,20 @@ bool create_egl() {
   if (g_xr.context == EGL_NO_CONTEXT) return false;
   const EGLint pb[] = {EGL_WIDTH, 16, EGL_HEIGHT, 16, EGL_NONE};
   g_xr.surface = eglCreatePbufferSurface(g_xr.display, g_xr.egl_config, pb);
-  return eglMakeCurrent(g_xr.display, g_xr.surface, g_xr.surface, g_xr.context) == EGL_TRUE;
+  if (eglMakeCurrent(g_xr.display, g_xr.surface, g_xr.surface, g_xr.context) != EGL_TRUE) return false;
+  // The shared pictures' import (video/xr_shared.h).
+  const char* gl_exts = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+  g_sgl.client_buffer = reinterpret_cast<PFNEGLGETNATIVECLIENTBUFFERANDROIDPROC>(
+      eglGetProcAddress("eglGetNativeClientBufferANDROID"));
+  g_sgl.create_image = reinterpret_cast<PFNEGLCREATEIMAGEKHRPROC>(eglGetProcAddress("eglCreateImageKHR"));
+  g_sgl.destroy_image = reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(eglGetProcAddress("eglDestroyImageKHR"));
+  g_sgl.image_target = reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+      eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+  g_sgl.ok = egl_exts && std::strstr(egl_exts, "EGL_ANDROID_image_native_buffer") && gl_exts &&
+             std::strstr(gl_exts, "GL_OES_EGL_image") && g_sgl.client_buffer && g_sgl.create_image &&
+             g_sgl.destroy_image && g_sgl.image_target;
+  XRLOG("AHardwareBuffer import: %s", g_sgl.ok ? "yes" : "no (the pictures are read back)");
+  return true;
 }
 
 bool create_actions() {
@@ -1213,6 +1353,7 @@ bool create_session() {
   sc.arraySize = 1;
   sc.mipCount = 1;
   if (!check(xrCreateSwapchain(g_xr.session, &sc, &g_xr.swapchain), "xrCreateSwapchain")) return false;
+  g_xr.swapchain_srgb = format == GL_SRGB8_ALPHA8;
   xrEnumerateSwapchainImages(g_xr.swapchain, 0, &count, nullptr);
   g_xr.images.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
   xrEnumerateSwapchainImages(g_xr.swapchain, count, &count,
@@ -1282,7 +1423,71 @@ void save_view(const OpengpXrView& v) {
         v.mode, v.effect, v.depth, v.world_scale, v.camera, v.screen_width, v.screen_distance, v.refresh);
 }
 
+// The runtime's GPU counters, turned on with the session; their paths
+// (all logged once).
+void metrics_start() {
+  if (!g_xr.has_metrics) return;
+  XrPerformanceMetricsStateMETA state{XR_TYPE_PERFORMANCE_METRICS_STATE_META};
+  state.enabled = XR_TRUE;
+  if (!check(g_xr.set_metrics(g_xr.session, &state), "xrSetPerformanceMetricsStateMETA")) {
+    g_xr.has_metrics = false;
+    return;
+  }
+  uint32_t n = 0;
+  g_xr.enumerate_counters(g_xr.instance, 0, &n, nullptr);
+  std::vector<XrPath> paths(n);
+  if (n) g_xr.enumerate_counters(g_xr.instance, n, &n, paths.data());
+  std::string names;
+  for (XrPath p : paths) {
+    char name[XR_MAX_PATH_LENGTH];
+    uint32_t len = 0;
+    if (XR_FAILED(xrPathToString(g_xr.instance, p, sizeof(name), &len, name))) continue;
+    names += ' ';
+    names += name;
+    if (!std::strcmp(name, "/perfmetrics_meta/app/gpu_frametime")) g_xr.app_gpu = p;
+    else if (!std::strcmp(name, "/perfmetrics_meta/compositor/gpu_frametime")) g_xr.compositor_gpu = p;
+    else if (!std::strcmp(name, "/perfmetrics_meta/device/gpu_utilization")) g_xr.gpu_util = p;
+    else if (std::strstr(name, "gpu") && (std::strstr(name, "level") || std::strstr(name, "clock"))) g_xr.gpu_level = p;
+  }
+  XRLOG("GPU counters (%u):%s", n, names.c_str());
+}
+
+float query_counter(XrPath path, XrPerformanceMetricsCounterUnitMETA* unit = nullptr) {
+  if (path == XR_NULL_PATH) return -1.0f;
+  XrPerformanceMetricsCounterMETA c{XR_TYPE_PERFORMANCE_METRICS_COUNTER_META};
+  if (XR_FAILED(g_xr.query_counter(g_xr.session, path, &c))) return -1.0f;
+  if (unit) *unit = c.counterUnit;
+  if (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_FLOAT_VALUE_VALID_BIT_META) return c.floatValue;
+  if (c.counterFlags & XR_PERFORMANCE_METRICS_COUNTER_UINT_VALUE_VALID_BIT_META) return static_cast<float>(c.uintValue);
+  return -1.0f;
+}
+
+// Every 100 ms on the layer's thread: the counters for the launcher.
+void metrics_poll(float refresh) {
+  if (!g_xr.has_metrics || g_xr.app_gpu == XR_NULL_PATH) return;
+  static auto next = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  if (now < next) return;
+  next = now + std::chrono::milliseconds(100);
+  XrPerformanceMetricsCounterUnitMETA unit = XR_PERFORMANCE_METRICS_COUNTER_UNIT_GENERIC_META;
+  const float app = query_counter(g_xr.app_gpu);
+  const float compositor = query_counter(g_xr.compositor_gpu);
+  float util = query_counter(g_xr.gpu_util, &unit);
+  const float level = query_counter(g_xr.gpu_level);
+  if (app < 0.0f) return;
+  // A percentage (the runtime's unit), else already a share.
+  if (util > 1.0f || unit == XR_PERFORMANCE_METRICS_COUNTER_UNIT_PERCENTAGE_META) util /= 100.0f;
+  std::lock_guard lock(g_gpu_mutex);
+  g_gpu.serial += 1;
+  g_gpu.app_ms = app;
+  g_gpu.compositor_ms = std::max(compositor, 0.0f);
+  g_gpu.utilization = util;
+  g_gpu.refresh = refresh;
+  g_gpu.gpu_level = level;
+}
+
 void session_started() {
+  metrics_start();
   apply_refresh(view_copy().refresh);
   if (g_xr.perf_level) {
     // The game's CPU work (the recompiled code, the emulated GPU) is the heavy part.
@@ -1688,7 +1893,180 @@ void update_pad(XrTime time) {
 
 // --- The frame loop ----------------------------------------------------------
 
+// --- The shared pictures (video/xr_shared.h) ----------------------------------
+
+// A buffer of a slot as a GL texture, imported once (again when the
+// renderer made the slot's buffer again: another id).
+GLuint shared_texture(int slot, int index, void* buffer, uint64_t id, bool nearest) {
+  if (slot < 0 || slot >= kImportSlots || !buffer) return 0;
+  Import& im = g_imports[slot][index];
+  if (im.texture && im.id == id) return im.texture;
+  if (im.texture) glDeleteTextures(1, &im.texture);
+  if (im.image != EGL_NO_IMAGE_KHR) g_sgl.destroy_image(g_xr.display, im.image);
+  im = Import{};
+  const EGLClientBuffer client = g_sgl.client_buffer(static_cast<const AHardwareBuffer*>(buffer));
+  const EGLint attr[] = {EGL_IMAGE_PRESERVED_KHR, EGL_TRUE, EGL_NONE};
+  const EGLImageKHR image =
+      client ? g_sgl.create_image(g_xr.display, EGL_NO_CONTEXT, EGL_NATIVE_BUFFER_ANDROID, client, attr)
+             : EGL_NO_IMAGE_KHR;
+  if (image == EGL_NO_IMAGE_KHR) {
+    static unsigned failures = 0;
+    if (failures++ < 5) XRLOG("AHardwareBuffer import failed (slot %d, buffer %d): 0x%x", slot, index, eglGetError());
+    return 0;
+  }
+  GLuint texture = 0;
+  glGenTextures(1, &texture);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  g_sgl.image_target(GL_TEXTURE_2D, static_cast<GLeglImageOES>(image));
+  const GLint filter = nearest ? GL_NEAREST : GL_LINEAR;
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, filter);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  glBindTexture(GL_TEXTURE_2D, 0);
+  im.id = id;
+  im.image = image;
+  im.texture = texture;
+  if (g_imported++ < 40) XRLOG("imported shared buffer: slot %d, buffer %d, texture %u", slot, index, texture);
+  return texture;
+}
+
+// Handed back when the GL commands submitted so far (its last reads) are done.
+void shared_retire(video::XrSharedPicture& p) {
+  if (!p.busy) return;
+  g_retiring.push_back({p.busy, glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0)});
+  glFlush();
+  p.busy = nullptr;
+}
+
+// The pictures whose reads are done, handed back to the renderer.
+void shared_poll() {
+  for (std::size_t i = 0; i < g_retiring.size();) {
+    Retiring& r = g_retiring[i];
+    const GLenum w = r.fence ? glClientWaitSync(r.fence, 0, 0) : GL_ALREADY_SIGNALED;
+    if (w == GL_TIMEOUT_EXPIRED) {
+      ++i;
+      continue;
+    }
+    if (r.fence) glDeleteSync(r.fence);
+    r.busy->store(0, std::memory_order_release);
+    g_retiring.erase(g_retiring.begin() + static_cast<std::ptrdiff_t>(i));
+  }
+}
+
+bool acquire_screen_image(uint32_t* index) {
+  XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+  if (!XR_SUCCEEDED(xrAcquireSwapchainImage(g_xr.swapchain, &ai, index))) return false;
+  XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+  wi.timeout = 100'000'000;
+  XrResult waited;
+  int tries = 0;
+  do waited = xrWaitSwapchainImage(g_xr.swapchain, &wi);
+  while (waited == XR_TIMEOUT_EXPIRED && ++tries < 20);
+  if (waited != XR_SUCCESS) {
+    check(waited, "xrWaitSwapchainImage");
+    return false;  // still acquired: the next acquire fails until the runtime recovers
+  }
+  return true;
+}
+
+// A shared picture: to the reprojection (read at every headset frame, kept
+// as the shown one), or copied into the swapchain (then handed back).
+void upload_shared(video::XrSharedPicture pic) {
+  GLuint color[3] = {}, depth[2] = {};
+  color[0] = shared_texture(pic.slot, 0, pic.color[0], pic.color_id[0], false);
+  if (pic.stereo) color[1] = shared_texture(pic.slot, 1, pic.color[1], pic.color_id[1], false);
+  if (pic.menu) color[2] = shared_texture(pic.slot, 2, pic.color[2], pic.color_id[2], false);
+  if (pic.depth[0] && pic.depth[1])
+    for (int e = 0; e < 2; ++e) depth[e] = shared_texture(pic.slot, 3 + e, pic.depth[e], pic.depth_id[e], true);
+  if (!color[0] || (pic.stereo && !color[1]) || (pic.menu && !color[2])) {
+    pic.busy->store(0);
+    return;
+  }
+  poster_capture_shared(color[0], pic.menu);
+  const unsigned used_w = pic.eye_width[0], used_h = pic.eye_height[0];
+  if (g_reproj_ok && view_copy().reprojection && pic.tag && pic.stereo && depth[0] && depth[1]) {
+    EyePair pair;
+    {
+      std::lock_guard lock(g_eyes_mutex);
+      pair = g_eye_ring[pic.tag % kEyeRing];
+    }
+    if (pair.tag == pic.tag) {
+      reproj::Eye drawn[2];
+      for (int e = 0; e < 2; ++e) drawn[e] = {pair.pose[e], pair.fov[e], pair.plane[e]};
+      if (reproj::set_source_shared(color, depth, pic.depth_width, pic.depth_height, drawn, pic.menu, used_w, used_h,
+                                    g_xr.swapchain_srgb)) {
+        shared_retire(g_shared_shown);
+        g_shared_shown = pic;
+        g_xr.shown_used[0] = used_w;
+        g_xr.shown_used[1] = used_h;
+        g_xr.shown_stereo = true;
+        g_xr.shown_menu = pic.menu;
+        g_xr.shown_tag = pic.tag;
+        g_shown_eyes = pair;
+        g_uploads.fetch_add(1);
+        g_shared_pictures.fetch_add(1);
+        return;
+      }
+    }
+  }
+  reproj::drop_source();
+  shared_retire(g_shared_shown);
+  uint32_t index = 0;
+  if (!acquire_screen_image(&index)) {
+    pic.busy->store(0);
+    return;
+  }
+  // Each eye at the size it was drawn, from the panel's bottom left (the
+  // layers' imageRect); the menu's panel after the eyes'.
+  const GLuint target = g_xr.images[index].image;
+  const unsigned games = pic.stereo ? 2u : 1u;
+  for (unsigned e = 0; e < games; ++e)
+    reproj::copy_panel(target, color[e], static_cast<int>(e * kWidth), 0, static_cast<int>(pic.eye_width[e]),
+                       static_cast<int>(pic.eye_height[e]), true, g_xr.swapchain_srgb);
+  if (pic.menu)
+    reproj::copy_panel(target, color[2], static_cast<int>(games * kWidth), 0, static_cast<int>(kWidth),
+                       static_cast<int>(kHeight), true, g_xr.swapchain_srgb);
+  shared_retire(pic);  // flushed: read once
+  XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+  if (check(xrReleaseSwapchainImage(g_xr.swapchain, &ri), "xrReleaseSwapchainImage")) {
+    g_xr.image_released = true;
+    g_xr.shown_used[0] = used_w;
+    g_xr.shown_used[1] = used_h;
+    g_xr.shown_stereo = pic.stereo;
+    g_xr.shown_menu = pic.menu;
+    g_xr.shown_tag = pic.tag;
+    if (pic.tag) {
+      std::lock_guard lock(g_eyes_mutex);
+      const EyePair& pair = g_eye_ring[pic.tag % kEyeRing];
+      g_shown_eyes = pair;
+      if (pair.tag != pic.tag) g_xr.shown_tag = 0;
+    }
+    g_uploads.fetch_add(1);
+    g_shared_pictures.fetch_add(1);
+  }
+}
+
 void upload_picture() {
+  shared_poll();
+  {
+    video::XrSharedPicture pic;
+    bool shared = false;
+    {
+      std::lock_guard lock(g_frame_mutex);
+      if (g_shared_new) {
+        pic = g_shared_ready;
+        g_shared_ready.busy = nullptr;
+        g_shared_new = false;
+        g_ready_new = false;  // an older read back picture (the game's selection) goes
+        shared = true;
+      }
+    }
+    if (shared) {
+      upload_shared(pic);
+      return;
+    }
+  }
   {
     std::lock_guard lock(g_frame_mutex);
     if (!g_ready_new) return;
@@ -1706,6 +2084,7 @@ void upload_picture() {
     }
     g_ready_new = false;
   }
+  shared_retire(g_shared_shown);  // the reprojection reads it no more (a new source, or none)
   poster_capture(g_upload, (g_upload_stereo ? 2u : 1u) + (g_upload_menu ? 1u : 0u), g_upload_menu);
   // The reprojection: a window or immersive picture with its eyes' depth
   // goes to the module (drawn again at every headset frame, below), not to
@@ -1878,6 +2257,9 @@ void locate_eyes(XrTime time) {
 // frame, drawing the virtual room, ending the frame (ns, and the frames the
 // room was drawn in).
 std::atomic<unsigned long long> g_wait_frame_ns{0}, g_room_ns{0}, g_end_frame_ns{0};
+// XR_META_recommended_layer_resolution over the last 10 s (the layer's thread).
+unsigned g_recommend_asked = 0, g_recommend_valid = 0;
+int g_recommend_min = 0, g_recommend_max = 0;
 std::atomic<unsigned> g_room_frames{0};
 
 unsigned long long ns_since(std::chrono::steady_clock::time_point t0) {
@@ -1906,6 +2288,7 @@ void frame() {
   }
 
   const OpengpXrView view = view_copy();
+  metrics_poll(view.refresh);
   // The reprojection: both eyes drawn again for this frame's eyes.
   bool reprojected = false;
   // The immersive model: around its bubble the room (passthrough or the
@@ -2052,6 +2435,28 @@ void frame() {
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
   }
+  // Meta's dynamic resolution: what the runtime recommends for the game's
+  // layer (the immersive eyes, else the screen), logged every 10 s and not
+  // followed (the launcher goes by the GPU's time). Asking is what lets the
+  // system raise the GPU to its top level (GalaxyQuest's finding).
+  if (g_xr.has_recommended && fs.shouldRender && g_xr.image_released) {
+    const XrCompositionLayerBaseHeader* game_layer =
+        immersive ? reinterpret_cast<const XrCompositionLayerBaseHeader*>(&projection)
+                  : reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quads[0]);
+    XrRecommendedLayerResolutionGetInfoMETA ri{XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_GET_INFO_META};
+    ri.layer = game_layer;
+    ri.predictedDisplayTime = fs.predictedDisplayTime;
+    XrRecommendedLayerResolutionMETA rr{XR_TYPE_RECOMMENDED_LAYER_RESOLUTION_META};
+    ++g_recommend_asked;
+    if (XR_SUCCEEDED(g_xr.recommended(g_xr.session, &ri, &rr)) && rr.isValid) {
+      const int w = rr.recommendedImageDimensions.width;
+      g_recommend_min = g_recommend_valid ? std::min(g_recommend_min, w) : w;
+      g_recommend_max = g_recommend_valid ? std::max(g_recommend_max, w) : w;
+      ++g_recommend_valid;
+      std::lock_guard lock(g_gpu_mutex);
+      g_gpu.recommended = static_cast<float>(w) / static_cast<float>(kWidth);
+    }
+  }
   XrFrameEndInfo ei{XR_TYPE_FRAME_END_INFO};
   ei.displayTime = fs.predictedDisplayTime;
   ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
@@ -2089,6 +2494,16 @@ void run() {
             "%u left out (the GPU still reading)",
             frames / s, pictures / s, pictures ? g_sink_ns.exchange(0) / 1e6 / pictures : 0.0,
             g_uploads.load() ? g_upload_ns.exchange(0) / 1e6 / g_uploads.exchange(0) : 0.0, reproj::take_busy());
+      XRLOG("pictures %s (%u shared shown); GPU: app %.2f ms, compositor %.2f ms, busy %.0f %%, level %.0f a frame",
+            g_shared_pictures.load() ? "shared (AHardwareBuffer)" : "read back", g_shared_pictures.exchange(0),
+            g_gpu.app_ms, g_gpu.compositor_ms, g_gpu.utilization * 100.0f, g_gpu.gpu_level);
+      if (g_xr.has_recommended) {
+        XRLOG("the runtime recommends the game's layer %d-%d px wide (%.2f-%.2f of the panel; %u of %u frames valid; "
+              "not followed)",
+              g_recommend_min, g_recommend_max, g_recommend_min / static_cast<float>(kWidth),
+              g_recommend_max / static_cast<float>(kWidth), g_recommend_valid, g_recommend_asked);
+        g_recommend_asked = g_recommend_valid = 0;
+      }
       if (frames) {
         const unsigned room = g_room_frames.exchange(0);
         XRLOG("per headset frame: waiting %.2f ms, end %.2f ms; virtual room in %u of %u frames, %.2f ms each",
@@ -2242,6 +2657,38 @@ extern "C" bool opengp_xr_active(unsigned* width, unsigned* height) {
   if (!g_active) return false;
   *width = kWidth;
   *height = kHeight;
+  return true;
+}
+
+// The launcher, before the renderer starts: whether the pictures may be
+// shared (xr.ini zero_copy, and this context can import AHardwareBuffers).
+extern "C" bool opengp_xr_zero_copy(void) {
+  const bool on = g_active && g_xr.config.zero_copy && g_sgl.ok;
+  XRLOG("pictures: %s", on ? "shared (zero copy)" : g_xr.config.zero_copy ? "read back (no import)" : "read back (xr.ini zero_copy = 0)");
+  return on;
+}
+
+// The renderer's shared sink (video::Renderer::set_xr_shared_output), on the
+// render thread once the GPU has drawn the picture: the newest waits for the
+// layer's thread; one it had not taken yet goes back at once.
+extern "C" void opengp_xr_shared_frame(const video::XrSharedPicture* picture) {
+  const auto t0 = std::chrono::steady_clock::now();
+  {
+    std::lock_guard lock(g_frame_mutex);
+    if (g_shared_new && g_shared_ready.busy) g_shared_ready.busy->store(0);
+    g_shared_ready = *picture;
+    g_shared_new = true;
+  }
+  g_frames_in.fetch_add(1);
+  g_sink_ns += static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::steady_clock::now() - t0).count());
+}
+
+// app/xr_view.h: the runtime's GPU counters.
+extern "C" bool opengp_xr_gpu(OpengpXrGpu* out) {
+  std::lock_guard lock(g_gpu_mutex);
+  if (!g_gpu.serial) return false;
+  *out = g_gpu;
   return true;
 }
 

@@ -51,6 +51,21 @@ bool init(unsigned panel_width, unsigned panel_height);
 bool set_source(const unsigned char* rgba, unsigned width, unsigned height, const uint16_t* depth,
                 unsigned depth_width, unsigned depth_height, const Eye drawn[2], bool menu,
                 unsigned used_width = 0, unsigned used_height = 0);
+// The newest picture shared by the renderer (video/xr_shared.h), as the
+// layer's GL textures: each eye's colour (`color[0]`, `color[1]`, the whole
+// texture the picture, rows from the top), the menu's (`color[2]`, the
+// panel's size) and each eye's depth (RGBA16F, the red channel, rows from
+// the top, `depth_width` x `depth_height`). Read again at every render()
+// until another source is set or it is dropped: the layer fences it.
+// `decode`: the colours are RGBA8 and the target sRGB (decoded in the shader).
+bool set_source_shared(const GLuint color[3], const GLuint depth[2], unsigned depth_width, unsigned depth_height,
+                       const Eye drawn[2], bool menu, unsigned used_width, unsigned used_height, bool decode);
+// A whole texture into the viewport (x, y, width, height) of `target`
+// (rows flipped when `flip`; sRGB decoded when `decode`): the shared pictures
+// into the swapchain, and the posters.
+void copy_panel(GLuint target, GLuint source, int x, int y, int width, int height, bool flip, bool decode);
+// A copy_panel target deleted (its framebuffer goes).
+void forget_target(GLuint target);
 bool has_source();
 // Pictures set_source could not take (every source still read) since the last call.
 unsigned take_busy();
