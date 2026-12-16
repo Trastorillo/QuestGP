@@ -157,6 +157,12 @@ class Renderer {
   // Pictures drawn but not handed over: every slot was still the layer's.
   u64 xr_shared_dropped() const { return xr_shared_dropped_; }
   void set_eye_depth(bool on) { eye_depth_want_ = on; }
+  // Multisampling of the eyes' pictures (the immersive mode and the 3D
+  // window): 2 or 4 samples a pixel, 0 or 1 none.
+  void set_msaa(u32 samples);
+  u32 msaa() const { return 1u << msaa_bits_; }
+  u64 efb_passes_msaa() const { return efb_passes_msaa_; }
+  u64 clears_rebuilt() const { return clears_rebuilt_; }
   // Hands a finished headset picture to the sink (the main loop, between
   // frames: the last one before the game paused is not held back).
   void poll_xr_output() {
@@ -239,6 +245,12 @@ class Renderer {
   // EFB readbacks (the game waits for what they read).
   void skip(const gx::Frame& frame);
   u64 frames_skipped() const { return frames_skipped_; }
+  // The EFB's render passes so far (the GPU's tiles load the EFB from memory
+  // at each one's start unless it begins cleared, and store it at its end),
+  // those that began cleared, and the game's clears folded into a pass's start.
+  u64 efb_passes() const { return efb_passes_; }
+  u64 efb_passes_cleared() const { return efb_passes_cleared_; }
+  u64 clears_folded() const { return clears_folded_; }
 
   const char* driver() const;
   u32 live_textures() const { return static_cast<u32>(textures_.size()); }
@@ -308,6 +320,58 @@ class Renderer {
   void end_pass();
   void draw(const gx::Frame& frame, const gx::DrawCmd& d);
   void clear(const gx::ClearCmd& c);
+  // A clear of the whole EFB with no pass open (right after a copy, or at a
+  // frame's start: the XFB copy's clear) is not drawn: the next EFB pass
+  // begins with it (its load op CLEAR), so the tiles neither load the old
+  // EFB nor draw the clear and store it again. False: draw it.
+  // `after_xfb_copy`: the clear is the picture's copy's own (right after the
+  // XFB copy, its rectangle): the rows under the picture (the EFB is 528
+  // high, the picture 480) are never shown, cleared with the rest.
+  bool fold_clear(const gx::ClearCmd& c, const gx::CopyCmd* after_xfb_copy);
+  // fold_clear's rule, whatever pass is open.
+  bool can_fold(const gx::ClearCmd& c, const gx::CopyCmd* after_xfb_copy) const;
+  // The XFB copy right before command `i` of `f`, if there is one (for fold_clear).
+  static const gx::CopyCmd* xfb_copy_before(const gx::Frame& f, std::size_t i);
+  // A folded clear, made real before anything reads the EFB.
+  void flush_clear(SDL_GPUCommandBuffer* cmd);
+  struct PendingClear {
+    bool color = false, depth = false;  // colour (with alpha) and depth (with the eyes' depth)
+    float rgba[4] = {0, 0, 0, 1};
+    float z = 1.0f;
+  } pending_clear_;
+  u64 efb_passes_ = 0, efb_passes_cleared_ = 0, clears_folded_ = 0;
+  // Multisampling: only the pass that draws an eye's picture, when it begins
+  // cleared and nothing needs its depth after it. Its samples then never
+  // leave the GPU's tiles: cleared there, resolved into the EFB's texture at
+  // its end, the depth dropped.
+  struct MsaaSpan {
+    std::size_t begin = 0, end = 0;  // the picture's commands (none: begin == end)
+  };
+  // A clear of a part of the EFB with no pass open, when all that was drawn
+  // since the last clear of the whole (colour, alpha and depth, each on its
+  // own: the shadow map's clear leaves the depth, which its draws do not
+  // write) lies within what it clears (the kart's shadow map, after its
+  // copy): the EFB is then that whole clear with this
+  // one over it, and the next pass begins so, instead of loading it. False:
+  // draw it.
+  bool rebuild_clear(SDL_GPUCommandBuffer* cmd, const gx::ClearCmd& c);
+  PendingClear last_full_;       // the last clear of the whole EFB ...
+  bool last_full_valid_ = false;  // ... what was drawn since lies in touched_ (host pixels: x0, y0, x1, y1)
+  int touched_[3][4] = {};  // colour, alpha, depth
+  void touch(int x, int y, int w, int h, bool color, bool alpha, bool depth);
+  // Diagnosis: the frame's passes, copies and clears in one line.
+  void log_passes(const gx::Frame& f, const MsaaSpan& span) const;
+  const char* rebuild_why_ = "no clear to rebuild";  // why the last one was not
+  MsaaSpan msaa_span(const gx::Frame& f) const;
+  bool msaa_textures();
+  void release_msaa();
+  u32 msaa_bits_ = 0;        // log2 of the samples
+  bool msaa_want_ = false;   // the command being drawn is the picture's
+  bool msaa_pass_ = false;   // the open pass is multisampled
+  SDL_GPUTexture* msaa_color_ = nullptr;
+  SDL_GPUTexture* msaa_depth_ = nullptr;
+  SDL_GPUTexture* msaa_eyez_ = nullptr;
+  u64 efb_passes_msaa_ = 0, clears_rebuilt_ = 0;
   void copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c);
   void present(SDL_GPUCommandBuffer* cmd, const Texture* xfb, float aspect, int eye = 0, bool last = true);
   // The 3D screen: the eye of the current EFB pass (-1 left, 1 right, 0
@@ -337,6 +401,7 @@ class Renderer {
   void set_debug_no_depth(bool on) { debug_no_depth_ = on; }
   // The immersive draws near the camera with their depth per pixel (off: per vertex, cheaper).
   void set_pixel_depth(bool on) { pixel_depth_ = on; }
+  bool pixel_depth() const { return pixel_depth_; }
   // The immersive eyes' culling by facing: 1 on, -1 the other sense, 0 off (xr.ini face_cull).
   void set_face_cull(int mode) { face_cull_ = mode; }
   // The immersive mode as a model: the world around the kart in a bubble of
@@ -352,7 +417,7 @@ class Renderer {
   }
  private:
   bool debug_no_depth_ = false;
-  bool pixel_depth_ = true;
+  bool pixel_depth_ = false;
   int face_cull_ = 1;
   unsigned immersive_last_tag_ = 0;  // the last frame's, for redraw()
   // The XFB copy's rectangle in the EFB as an NDC transform (x, y scale,

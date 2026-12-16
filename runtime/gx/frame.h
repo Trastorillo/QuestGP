@@ -144,6 +144,7 @@ struct DrawCmd {
 struct ClearCmd {
   u32 x, y, width, height;
   bool color, alpha, depth;
+  bool efb_alpha;  // the EFB's format has alpha (else its alpha is never read: any will do)
   u32 rgba;     // red in the lowest byte
   float z;      // 0..1
 };

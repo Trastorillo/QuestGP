@@ -7,6 +7,25 @@
 // user/xr.ini.
 #pragma once
 
+#include <cmath>
+
+// The 3D window: 60 inches across its diagonal at most (the flat giant screen
+// has no such limit). Real inches, as it stands in the room: the settings'
+// width and distance times the world scale (opengp_xr_window_shrink), which
+// brings the window nearer by as much as it shrinks it. Its resolution is at
+// most kXrWindowScale.
+constexpr float kXrWindowInches = 60.0f;
+constexpr float kXrWindowScale = 1.25f;
+constexpr float kXrWindowScale30 = 2.0f;  // with 30 pictures a second
+// What the world scale makes of the screen's size and distance.
+inline float opengp_xr_window_shrink(float world_scale) {
+  return world_scale < 0.25f ? 0.25f : world_scale > 1.0f ? 1.0f : world_scale;
+}
+// The width (metres) of a screen of `inches` whose shape is `aspect` (width / height).
+inline float opengp_xr_inches_width(float inches, float aspect) {
+  return inches * 0.0254f * aspect / std::sqrt(1.0f + aspect * aspect);
+}
+
 extern "C" {
 
 struct OpengpXrView {
@@ -55,6 +74,8 @@ struct OpengpXrGpu {
   float refresh;         // the headset's refresh rate (Hz)
   float gpu_level;       // the runtime's GPU level counter if it has one (-1 unknown)
   float recommended;     // XR_META_recommended_layer_resolution: the eyes' recommended width over the full one (-1 none)
+  float layer_ms;        // the headset layer's own GPU time per headset frame (its GLES work: the reprojection,
+                         // the virtual room), from a timer query; -1 unknown. The game's is app_ms minus it.
 };
 
 // False without the headset layer.

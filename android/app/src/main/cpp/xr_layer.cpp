@@ -218,7 +218,70 @@ std::atomic<unsigned> g_shared_pictures{0};  // the 10 s log: shared pictures sh
 
 // The runtime's GPU counters (opengp_xr_gpu).
 std::mutex g_gpu_mutex;
-OpengpXrGpu g_gpu{0, 0.0f, 0.0f, -1.0f, 0.0f, -1.0f, -1.0f};
+OpengpXrGpu g_gpu{0, 0.0f, 0.0f, -1.0f, 0.0f, -1.0f, -1.0f, -1.0f};
+
+// The layer's own GPU time per headset frame (GL_EXT_disjoint_timer_query):
+// a query around each frame's GL work, read back a few frames later without
+// waiting. Summed here, averaged into g_gpu.layer_ms at each counters' poll.
+struct LayerTimer {
+  bool tried = false, ok = false, open = false;
+  PFNGLGETQUERYOBJECTUI64VEXTPROC get_u64 = nullptr;
+  static constexpr int kQueries = 6;
+  GLuint q[kQueries] = {};
+  bool pending[kQueries] = {};
+  int next = 0;
+};
+LayerTimer g_ltimer;
+std::atomic<unsigned long long> g_layer_gpu_ns{0};
+std::atomic<unsigned> g_layer_gpu_frames{0};
+
+// The finished queries (never waits); a disjoint GPU (its clock changed)
+// throws the pending ones away.
+void layer_timer_collect() {
+  LayerTimer& t = g_ltimer;
+  GLint disjoint = 0;
+  glGetIntegerv(GL_GPU_DISJOINT_EXT, &disjoint);
+  for (int i = 0; i < LayerTimer::kQueries; ++i) {
+    if (!t.pending[i]) continue;
+    GLuint available = 0;
+    glGetQueryObjectuiv(t.q[i], GL_QUERY_RESULT_AVAILABLE, &available);
+    if (!available && !disjoint) continue;
+    t.pending[i] = false;
+    if (disjoint || !available) continue;
+    GLuint64 ns = 0;
+    t.get_u64(t.q[i], GL_QUERY_RESULT, &ns);
+    if (ns < 200'000'000ull) {  // a sane frame's
+      g_layer_gpu_ns += ns;
+      g_layer_gpu_frames += 1;
+    }
+  }
+}
+
+void layer_timer_begin() {
+  LayerTimer& t = g_ltimer;
+  if (!t.tried) {
+    t.tried = true;
+    const char* ext = reinterpret_cast<const char*>(glGetString(GL_EXTENSIONS));
+    t.get_u64 = reinterpret_cast<PFNGLGETQUERYOBJECTUI64VEXTPROC>(eglGetProcAddress("glGetQueryObjectui64vEXT"));
+    t.ok = ext && std::strstr(ext, "GL_EXT_disjoint_timer_query") && t.get_u64;
+    if (t.ok) glGenQueries(LayerTimer::kQueries, t.q);
+    XRLOG("the layer's GPU timer: %s", t.ok ? "yes" : "no");
+  }
+  if (!t.ok) return;
+  layer_timer_collect();
+  if (t.pending[t.next]) return;  // all still in flight: this frame goes untimed
+  glBeginQuery(GL_TIME_ELAPSED_EXT, t.q[t.next]);
+  t.open = true;
+}
+
+void layer_timer_end() {
+  LayerTimer& t = g_ltimer;
+  if (!t.open) return;
+  glEndQuery(GL_TIME_ELAPSED_EXT);
+  t.open = false;
+  t.pending[t.next] = true;
+  t.next = (t.next + 1) % LayerTimer::kQueries;
+}
 
 // The immersive mode's eyes: the poses and fields each frame was drawn for,
 // by tag (the latest few), so that the picture is shown with its own.
@@ -293,12 +356,18 @@ std::atomic<bool> g_on_track{true};
 // The mode in effect: the immersive mode (2) is the 3D window (1) off the track.
 int shown_mode(const OpengpXrView& v) { return v.mode == 2 && !g_on_track.load() ? 1 : v.mode; }
 
-float screen_scale(const OpengpXrView& v) { return shown_mode(v) == 2 ? 1.0f : std::clamp(v.world_scale, 0.25f, 1.0f); }
+float screen_scale(const OpengpXrView& v) { return shown_mode(v) == 2 ? 1.0f : opengp_xr_window_shrink(v.world_scale); }
 
 // The game's picture's shape on the screen and in the 3D window (width /
 // height; the launcher: 16:9 off the track by default, the picture squeezed
 // into the 4:3 image and widened again by the screen's shape).
 std::atomic<float> g_picture_aspect{4.0f / 3.0f};
+
+// The screen's width in effect (metres, before screen_scale).
+float shown_width(const OpengpXrView& v) {
+  if (shown_mode(v) == 0) return v.screen_width;
+  return std::min(v.screen_width, opengp_xr_inches_width(kXrWindowInches, g_picture_aspect.load()) / screen_scale(v));
+}
 
 OpengpXrView view_copy() {
   std::lock_guard lock(g_view_mutex);
@@ -424,6 +493,9 @@ struct Xr {
   PFN_xrGetSpaceBoundingBox2DFB space_box = nullptr;
   PFN_xrGetSpaceComponentStatusFB space_component = nullptr;
   XrSwapchain room_swapchain = XR_NULL_HANDLE;
+  XrSwapchain frame_swapchain = XR_NULL_HANDLE;  // the window's frame (window_frame)
+  float frame_aspect = 0.0f;                     // the window's shape it was painted for
+  int64_t swapchain_format = 0;
   std::vector<XrSwapchainImageOpenGLESKHR> room_images;
 };
 
@@ -1354,6 +1426,7 @@ bool create_session() {
   sc.mipCount = 1;
   if (!check(xrCreateSwapchain(g_xr.session, &sc, &g_xr.swapchain), "xrCreateSwapchain")) return false;
   g_xr.swapchain_srgb = format == GL_SRGB8_ALPHA8;
+  g_xr.swapchain_format = format;
   xrEnumerateSwapchainImages(g_xr.swapchain, 0, &count, nullptr);
   g_xr.images.assign(count, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
   xrEnumerateSwapchainImages(g_xr.swapchain, count, &count,
@@ -1474,7 +1547,9 @@ void metrics_poll(float refresh) {
   const float compositor = query_counter(g_xr.compositor_gpu);
   float util = query_counter(g_xr.gpu_util, &unit);
   const float level = query_counter(g_xr.gpu_level);
-  if (app < 0.0f) return;
+  // A reading the runtime has not filled (the first after the session
+  // starts can be garbage: 5e11 ms) is left out.
+  if (!(app >= 0.0f) || app > 250.0f || !(compositor < 250.0f)) return;
   // A percentage (the runtime's unit), else already a share.
   if (util > 1.0f || unit == XR_PERFORMANCE_METRICS_COUNTER_UNIT_PERCENTAGE_META) util /= 100.0f;
   std::lock_guard lock(g_gpu_mutex);
@@ -1484,6 +1559,9 @@ void metrics_poll(float refresh) {
   g_gpu.utilization = util;
   g_gpu.refresh = refresh;
   g_gpu.gpu_level = level;
+  const unsigned timed = g_layer_gpu_frames.exchange(0);
+  const unsigned long long timed_ns = g_layer_gpu_ns.exchange(0);
+  if (timed) g_gpu.layer_ms = static_cast<float>(timed_ns / 1e6 / timed);
 }
 
 void session_started() {
@@ -1693,7 +1771,7 @@ void update_pad(XrTime time) {
       grabbing = true;
       grab_mid = mid;
       grab_hands = std::max(hands, 0.05f);
-      grab_width = g_view.screen_width;
+      grab_width = shown_width(g_view);
       grab_centre = {g_xr.config.screen_x * k, g_xr.config.screen_height * k, -g_view.screen_distance * k};
       grab_gain = std::clamp(g_view.screen_distance * k / 0.6f, 1.0f, 4.0f);
       XrHapticActionInfo hi{XR_TYPE_HAPTIC_ACTION_INFO};
@@ -1710,6 +1788,7 @@ void update_pad(XrTime time) {
     }
     const float g = grab_gain;
     g_view.screen_width = std::clamp(grab_width * hands / grab_hands, 0.5f, 30.0f);
+    g_view.screen_width = shown_width(g_view);  // (the window's limit)
     g_view.screen_distance = std::clamp(-(grab_centre.z + (mid.z - grab_mid.z) * g) / k, 0.5f, 50.0f);
     g_xr.config.screen_height = std::clamp((grab_centre.y + (mid.y - grab_mid.y) * g) / k, -5.0f, 5.0f);
     g_xr.config.screen_x = std::clamp((grab_centre.x + (mid.x - grab_mid.x) * g) / k, -10.0f, 10.0f);
@@ -1846,7 +1925,7 @@ void update_pad(XrTime time) {
       view_changed_locked();
       if (log) {
         XRLOG("world scale %.2f: the screen (the kart on its plane) at %.2f m, %.2f m wide", g_view.world_scale,
-              g_view.screen_distance * screen_scale(g_view), g_view.screen_width * screen_scale(g_view));
+              g_view.screen_distance * screen_scale(g_view), shown_width(g_view) * screen_scale(g_view));
       }
     }
     if (log) last_log = now;
@@ -2175,6 +2254,123 @@ void view_housekeeping(bool flush) {
 
 // The eyes for the next game frame (the immersive mode): located now, kept
 // by tag, with their whole field.
+// --- The window's frame ---------------------------------------------------------
+// White, with red studs, around the 3D window: a picture of its own, painted
+// once (again if the window's shape changes) and shown by the compositor as a
+// quad over the window's edge, its middle transparent. The game's pictures
+// and their reprojection do not know of it and do not pay for it.
+constexpr float kFrameBorder = 0.055f;  // its width, in the window's widths
+constexpr float kFrameOver = 0.002f;    // how much of the window it covers, at each side
+constexpr int kFrameWidth = 1440;       // pixels across, the frame's whole width
+
+bool window_frame(float aspect) {
+  if (std::fabs(aspect - g_xr.frame_aspect) < 0.005f) return g_xr.frame_swapchain != XR_NULL_HANDLE;
+  g_xr.frame_aspect = aspect;  // tried once for each shape
+  if (g_xr.frame_swapchain) xrDestroySwapchain(g_xr.frame_swapchain);
+  g_xr.frame_swapchain = XR_NULL_HANDLE;
+  const float px = kFrameWidth / (1.0f + 2.0f * kFrameBorder);  // pixels in a window's width
+  const int w = kFrameWidth, h = static_cast<int>(std::lround(px * (1.0f / aspect + 2.0f * kFrameBorder)));
+  XrSwapchainCreateInfo sc{XR_TYPE_SWAPCHAIN_CREATE_INFO};
+  sc.createFlags = XR_SWAPCHAIN_CREATE_STATIC_IMAGE_BIT;
+  sc.usageFlags = XR_SWAPCHAIN_USAGE_SAMPLED_BIT | XR_SWAPCHAIN_USAGE_TRANSFER_DST_BIT;
+  sc.format = g_xr.swapchain_format;
+  sc.sampleCount = 1;
+  sc.width = static_cast<uint32_t>(w);
+  sc.height = static_cast<uint32_t>(h);
+  sc.faceCount = sc.arraySize = sc.mipCount = 1;
+  XrSwapchain chain = XR_NULL_HANDLE;
+  if (!check(xrCreateSwapchain(g_xr.session, &sc, &chain), "xrCreateSwapchain (frame)")) return false;
+
+  const auto step = [](float a, float b, float v) {
+    const float t = std::clamp((v - a) / (b - a), 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+  };
+  // The signed distance to a rectangle with round corners (negative inside).
+  const auto box = [](float x, float y, float hx, float hy, float r) {
+    const float qx = std::fabs(x) - hx + r, qy = std::fabs(y) - hy + r;
+    return std::hypot(std::max(qx, 0.0f), std::max(qy, 0.0f)) + std::min(std::max(qx, qy), 0.0f) - r;
+  };
+  const float border = kFrameBorder * px, over = kFrameOver * px;
+  const float hx = 0.5f * w, hy = 0.5f * h;
+  // The studs along the middle of the border, one at each corner, evenly
+  // spaced on each side.
+  const float sx = hx - 0.5f * border, sy = hy - 0.5f * border;
+  const float nx = std::round(2.0f * sx / (1.9f * border)), ny = std::round(2.0f * sy / (1.9f * border));
+  const float gx = 2.0f * sx / nx, gy = 2.0f * sy / ny;
+  const float radius = 0.24f * border;
+  const bool srgb = g_xr.swapchain_srgb;
+  std::vector<unsigned char> rgba(static_cast<std::size_t>(w) * h * 4);
+  for (int j = 0; j < h; ++j)
+    for (int i = 0; i < w; ++i) {
+      const float x = i + 0.5f - hx, y = hy - j - 0.5f;  // from the middle, y up
+      const float outer = box(x, y, hx - 1.0f, hy - 1.0f, 0.45f * border);
+      const float inner = box(x, y, hx - border - over, hy - border - over, 0.5f);
+      const float a = std::clamp(0.5f - outer, 0.0f, 1.0f) * std::clamp(0.5f + inner, 0.0f, 1.0f);
+      unsigned char* o = &rgba[(static_cast<std::size_t>(j) * w + i) * 4];
+      if (a <= 0.0f) continue;  // (zeroed)
+      // White lacquer, rounded off toward both edges.
+      const float edge = std::min(-outer, inner);
+      const float white = 0.60f + 0.28f * step(0.0f, 0.16f * border, edge);
+      float c[3] = {white, white, white * 0.985f};
+      // The nearest stud: on a horizontal side, or on a vertical one.
+      const float ax = std::clamp(std::round((x + sx) / gx), 0.0f, nx) * gx - sx, ay = y > 0.0f ? sy : -sy;
+      const float bx = x > 0.0f ? sx : -sx, by = std::clamp(std::round((y + sy) / gy), 0.0f, ny) * gy - sy;
+      const bool on_side = std::hypot(x - bx, y - by) < std::hypot(x - ax, y - ay);
+      const float dx = (x - (on_side ? bx : ax)) / radius, dy = (y - (on_side ? by : ay)) / radius;
+      // Its shadow on the white, a little below.
+      const float shadow = 1.0f - 0.45f * (1.0f - step(0.75f, 1.45f, std::hypot(dx - 0.12f, dy + 0.22f)));
+      for (float& v : c) v *= shadow;
+      const float d = std::hypot(dx, dy);
+      const float stud = std::clamp((1.0f - d) * radius + 0.5f, 0.0f, 1.0f);
+      if (stud > 0.0f) {
+        // A dome lit from above, to the left.
+        const float nz = std::sqrt(std::max(0.0f, 1.0f - d * d));
+        const float light = std::max(0.0f, -0.40f * dx + 0.58f * dy + 0.71f * nz);
+        const float shine = std::pow(light, 24.0f);
+        const float red[3] = {0.12f + 0.62f * light + 0.35f * shine, 0.006f + 0.02f * light + 0.40f * shine,
+                              0.006f + 0.02f * light + 0.38f * shine};
+        for (int k = 0; k < 3; ++k) c[k] += (red[k] - c[k]) * stud;
+      }
+      // Linear so far; premultiplied, then encoded as the format wants it.
+      for (int k = 0; k < 3; ++k) {
+        const float v = std::clamp(c[k] * a, 0.0f, 1.0f);
+        const float e = !srgb ? v : v <= 0.0031308f ? 12.92f * v : 1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f;
+        o[k] = static_cast<unsigned char>(std::lround(e * 255.0f));
+      }
+      o[3] = static_cast<unsigned char>(std::lround(a * 255.0f));
+    }
+
+  uint32_t count = 0, index = 0;
+  xrEnumerateSwapchainImages(chain, 0, &count, nullptr);
+  std::vector<XrSwapchainImageOpenGLESKHR> images(count, {XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR});
+  xrEnumerateSwapchainImages(chain, count, &count, reinterpret_cast<XrSwapchainImageBaseHeader*>(images.data()));
+  XrSwapchainImageAcquireInfo ai{XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
+  XrSwapchainImageWaitInfo wi{XR_TYPE_SWAPCHAIN_IMAGE_WAIT_INFO};
+  wi.timeout = XR_INFINITE_DURATION;
+  XrSwapchainImageReleaseInfo ri{XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
+  bool ok = check(xrAcquireSwapchainImage(chain, &ai, &index), "xrAcquireSwapchainImage (frame)") &&
+            check(xrWaitSwapchainImage(chain, &wi), "xrWaitSwapchainImage (frame)");
+  if (ok) {
+    // GL's rows go from the bottom, the picture's from the top.
+    std::vector<unsigned char> up(rgba.size());
+    const std::size_t row = static_cast<std::size_t>(w) * 4;
+    for (int j = 0; j < h; ++j) std::memcpy(&up[j * row], &rgba[(h - 1 - j) * row], row);
+    glBindTexture(GL_TEXTURE_2D, images[index].image);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, up.data());
+    glBindTexture(GL_TEXTURE_2D, 0);
+    glFlush();
+    ok = check(xrReleaseSwapchainImage(chain, &ri), "xrReleaseSwapchainImage (frame)");
+  }
+  if (!ok) {
+    xrDestroySwapchain(chain);
+    return false;
+  }
+  g_xr.frame_swapchain = chain;
+  XRLOG("the window's frame: %dx%d", w, h);
+  return true;
+}
+
 void locate_eyes(XrTime time) {
   XrViewLocateInfo li{XR_TYPE_VIEW_LOCATE_INFO};
   li.viewConfigurationType = XR_VIEW_CONFIGURATION_TYPE_PRIMARY_STEREO;
@@ -2203,7 +2399,7 @@ void locate_eyes(XrTime time) {
     cx = g_xr.config.screen_x * k;
     cy = g_xr.config.screen_height * k;
     cz = -view.screen_distance * k;
-    hw = 0.5f * view.screen_width * k;
+    hw = 0.5f * shown_width(view) * k;
     hh = hw / g_picture_aspect.load();
   }
   EyePair pair;
@@ -2277,6 +2473,9 @@ void frame() {
   if (!waited_ok) return;
   XrFrameBeginInfo bi{XR_TYPE_FRAME_BEGIN_INFO};
   if (!XR_SUCCEEDED(xrBeginFrame(g_xr.session, &bi))) return;
+  struct TimerGuard {  // the GPU timer below, ended on an early return
+    ~TimerGuard() { layer_timer_end(); }
+  } timer_guard;
 
   update_pad(fs.predictedDisplayTime);
   locate_eyes(fs.predictedDisplayTime);
@@ -2286,6 +2485,9 @@ void frame() {
     g_upload_ns += static_cast<unsigned long long>(std::chrono::duration_cast<std::chrono::nanoseconds>(
         std::chrono::steady_clock::now() - t0).count());
   }
+  // The layer's GPU work this frame, timed from here: after the picture's
+  // arrival (its wait for the game's GPU work is not the layer's time).
+  layer_timer_begin();
 
   const OpengpXrView view = view_copy();
   metrics_poll(view.refresh);
@@ -2322,7 +2524,8 @@ void frame() {
   // One quad for both eyes, or one per eye (the 3D screen: each its half).
   XrCompositionLayerQuad quads[3] = {
       {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}, {XR_TYPE_COMPOSITION_LAYER_QUAD}};
-  const XrCompositionLayerBaseHeader* layers[6];
+  XrCompositionLayerQuad frame_quad{XR_TYPE_COMPOSITION_LAYER_QUAD};  // the window's frame
+  const XrCompositionLayerBaseHeader* layers[8];
   uint32_t layer_count = 0;
   XrCompositionLayerSettingsFB sharpen{XR_TYPE_COMPOSITION_LAYER_SETTINGS_FB};
   sharpen.layerFlags = XR_COMPOSITION_LAYER_SETTINGS_QUALITY_SUPER_SAMPLING_BIT_FB |
@@ -2414,8 +2617,24 @@ void frame() {
       quad.pose.orientation.w = 1.0f;
       const float k = screen_scale(view);
       quad.pose.position = {g_xr.config.screen_x * k, g_xr.config.screen_height * k, -view.screen_distance * k};
-      quad.size = {view.screen_width * k, view.screen_width * k / g_picture_aspect.load()};
+      quad.size = {shown_width(view) * k, shown_width(view) * k / g_picture_aspect.load()};
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
+    }
+    // The 3D window's frame, over its edge (window_frame).
+    if (shown_mode(view) == 1 && (!immersive || window_eyes) && window_frame(g_picture_aspect.load())) {
+      const float k = screen_scale(view), width = shown_width(view) * k;
+      frame_quad.next = settings;
+      frame_quad.space = g_xr.local;
+      frame_quad.layerFlags = XR_COMPOSITION_LAYER_BLEND_TEXTURE_SOURCE_ALPHA_BIT;
+      frame_quad.eyeVisibility = XR_EYE_VISIBILITY_BOTH;
+      frame_quad.subImage.swapchain = g_xr.frame_swapchain;
+      const float px = kFrameWidth / (1.0f + 2.0f * kFrameBorder);
+      const int high = static_cast<int>(std::lround(px * (1.0f / g_xr.frame_aspect + 2.0f * kFrameBorder)));
+      frame_quad.subImage.imageRect = {{0, 0}, {kFrameWidth, high}};
+      frame_quad.pose.orientation.w = 1.0f;
+      frame_quad.pose.position = {g_xr.config.screen_x * k, g_xr.config.screen_height * k, -view.screen_distance * k};
+      frame_quad.size = {width * (1.0f + 2.0f * kFrameBorder), width * (1.0f / g_xr.frame_aspect + 2.0f * kFrameBorder)};
+      layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&frame_quad);
     }
     // The menu: its own panel, the same for both eyes, a little in front of
     // the screen, blended (premultiplied).
@@ -2431,7 +2650,7 @@ void frame() {
       quad.pose.orientation.w = 1.0f;
       const float k = std::max(screen_scale(view), 0.6f) * 0.97f;  // in front, the same angle
       quad.pose.position = {g_xr.config.screen_x * k, g_xr.config.screen_height * k, -view.screen_distance * k};
-      quad.size = {view.screen_width * k, view.screen_width * k * kHeight / kWidth};
+      quad.size = {shown_width(view) * k, shown_width(view) * k * kHeight / kWidth};
       layers[layer_count++] = reinterpret_cast<const XrCompositionLayerBaseHeader*>(&quad);
     }
   }
@@ -2462,6 +2681,7 @@ void frame() {
   ei.environmentBlendMode = XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
   ei.layerCount = layer_count;
   ei.layers = layers;
+  layer_timer_end();
   const auto end_start = std::chrono::steady_clock::now();
   check(xrEndFrame(g_xr.session, &ei), "xrEndFrame");
   g_end_frame_ns += ns_since(end_start);
@@ -2494,9 +2714,10 @@ void run() {
             "%u left out (the GPU still reading)",
             frames / s, pictures / s, pictures ? g_sink_ns.exchange(0) / 1e6 / pictures : 0.0,
             g_uploads.load() ? g_upload_ns.exchange(0) / 1e6 / g_uploads.exchange(0) : 0.0, reproj::take_busy());
-      XRLOG("pictures %s (%u shared shown); GPU: app %.2f ms, compositor %.2f ms, busy %.0f %%, level %.0f a frame",
+      XRLOG("pictures %s (%u shared shown); GPU: app %.2f ms (the layer %.2f ms of it), compositor %.2f ms, busy %.0f "
+            "%%, level %.0f a frame",
             g_shared_pictures.load() ? "shared (AHardwareBuffer)" : "read back", g_shared_pictures.exchange(0),
-            g_gpu.app_ms, g_gpu.compositor_ms, g_gpu.utilization * 100.0f, g_gpu.gpu_level);
+            g_gpu.app_ms, g_gpu.layer_ms, g_gpu.compositor_ms, g_gpu.utilization * 100.0f, g_gpu.gpu_level);
       if (g_xr.has_recommended) {
         XRLOG("the runtime recommends the game's layer %d-%d px wide (%.2f-%.2f of the panel; %u of %u frames valid; "
               "not followed)",
@@ -2593,7 +2814,7 @@ extern "C" bool opengp_xr_get_view(OpengpXrView* out) {
   out->kart_disparity = kart_disparity(g_view);
   // The background never further apart on the screen than the eyes (63 mm):
   // the eyes would have to diverge.
-  const float width = std::max(g_view.screen_width * screen_scale(g_view), 0.2f);
+  const float width = std::max(shown_width(g_view) * screen_scale(g_view), 0.2f);
   out->effect = std::min(out->effect, 2.0f * 0.063f / width);
   return true;
 }

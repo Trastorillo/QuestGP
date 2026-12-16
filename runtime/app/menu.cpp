@@ -699,15 +699,30 @@ void Menu::page_vr(MenuModel& m) {
   int resolution = 0;
   for (int i = 1; i < 7; ++i)
     if (std::fabs(kScaleValues[i] - current) < 0.01f) resolution = i;
-  if (w::row_choice({"Resoluci\xC3\xB3n", "La nitidez del juego: veces 640\xC3\x97" "528. M\xC3\xA1s gasta m\xC3\xA1s GPU (en 3D e inmersivo se dibuja dos veces). 2,5\xC3\x97 queda entre 2\xC3\x97 y 3\xC3\x97."},
+  if (w::row_choice({"Resoluci\xC3\xB3n", "La nitidez del juego: veces 640\xC3\x97" "528. M\xC3\xA1s gasta m\xC3\xA1s GPU (en 3D e inmersivo se dibuja dos veces). El inmersivo llega como mucho a 2,5\xC3\x97 (2,25\xC3\x97 sin las 30 fijas) y la ventana 3D a 2\xC3\x97 a 30 o 1,25\xC3\x97 a 60."},
                     &resolution, kScales)) {
     m.settings->xr_resolution = kScaleValues[resolution];
     if (resolution == 0) m.settings->internal_resolution = 0;
   }
   w::row_toggle({"Saltar fotogramas", "Si la GPU no llega a tiempo, no se dibuja ese fotograma y el juego mantiene su velocidad original (en vez de ir a c\xC3\xA1mara lenta). La imagen se mueve a saltos algo mayores; las gafas siguen reproyectando a su frecuencia."},
                 &m.settings->xr_frame_skip);
-  w::row_toggle({"Resoluci\xC3\xB3n din\xC3\xA1mica", "La resoluci\xC3\xB3n elegida es la m\xC3\xA1xima: si la GPU no llega a tiempo baja en cuartos de paso (hasta 1,5\xC3\x97) y vuelve a subir cuando le sobra tiempo."},
+  w::row_toggle({"Resoluci\xC3\xB3n din\xC3\xA1mica", "La resoluci\xC3\xB3n elegida es la m\xC3\xA1xima: si la GPU no llega a tiempo, primero baja a 45 im\xC3\xA1genes por segundo y luego la resoluci\xC3\xB3n poco a poco (hasta 1,5\xC3\x97 en inmersivo y 1\xC3\x97 en la ventana); vuelve a subir cuando le sobra tiempo. Para ir a 60, elige una resoluci\xC3\xB3n menor."},
                 &m.settings->xr_dynamic_resolution);
+  static const std::vector<std::string> kPace = {"Autom\xC3\xA1tico", "30 fijas"};
+  int pace = m.settings->xr_30 ? 1 : 0;
+  if (w::row_choice({"Im\xC3\xA1genes/s en inmersivo", "En carrera. Autom\xC3\xA1tico: 60 o 45, seg\xC3\xBAn llegue la GPU. 30 fijas: ritmo regular y m\xC3\xA1s tiempo para subir la resoluci\xC3\xB3n; las gafas siguen a su frecuencia."},
+                    &pace, kPace))
+    m.settings->xr_30 = pace == 1;
+  static const std::vector<std::string> kWindowPace = {"60, hasta 1,25\xC3\x97", "30, hasta 2\xC3\x97"};
+  int window_pace = m.settings->xr_window_30 ? 1 : 0;
+  if (w::row_choice({"Im\xC3\xA1genes/s en ventana 3D", "En carrera. 60: m\xC3\xA1s fluido, con menos resoluci\xC3\xB3n. 30: m\xC3\xA1s n\xC3\xADtido. Es el m\xC3\xA1ximo: si la GPU no llega, la resoluci\xC3\xB3n baja sola, y nunca pasa de la elegida arriba."},
+                    &window_pace, kWindowPace))
+    m.settings->xr_window_30 = window_pace == 1;
+  static const std::vector<std::string> kMsaa = {"No", "2\xC3\x97", "4\xC3\x97"};
+  int msaa = m.settings->xr_msaa >= 4 ? 2 : m.settings->xr_msaa >= 2 ? 1 : 0;
+  if (w::row_choice({"Suavizado de bordes", "Quita los dientes de sierra de los objetos en la ventana 3D y en inmersivo (MSAA). No cambia las texturas ni lo recortado con transparencia."},
+                    &msaa, kMsaa))
+    m.settings->xr_msaa = msaa == 2 ? 4 : msaa == 1 ? 2 : 0;
 
   w::section("C\xC3\xA1mara y mundo");
   w::row_slider({"Distancia de la c\xC3\xA1mara", "La c\xC3\xA1mara del juego m\xC3\xA1s lejos del kart: el kart m\xC3\xA1s peque\xC3\xB1o y m\xC3\xA1s pista a la vista."},
@@ -725,8 +740,21 @@ void Menu::page_vr(MenuModel& m) {
                 &v.depth, 0.5f, 5.0f, 0.1f, "%.1f");
 
   w::section("Pantalla");
-  w::row_slider({"Tama\xC3\xB1o", "El ancho de la pantalla gigante."}, &v.screen_width, 1.0f, 15.0f, 0.25f, "%.2f m");
-  w::row_slider({"Distancia", "A qu\xC3\xA9 distancia est\xC3\xA1 de ti."}, &v.screen_distance, 1.0f, 15.0f, 0.25f, "%.2f m");
+  if (v.mode == 0) {
+    w::row_slider({"Tama\xC3\xB1o", "El ancho de la pantalla gigante."}, &v.screen_width, 1.0f, 15.0f, 0.25f, "%.2f m");
+    w::row_slider({"Distancia", "A qu\xC3\xA9 distancia est\xC3\xA1 de ti."}, &v.screen_distance, 1.0f, 15.0f, 0.25f, "%.2f m");
+  } else {
+    // The 3D window: as it stands in the room (app/xr_view.h), in inches, up
+    // to its limit, and metres.
+    const float k = opengp_xr_window_shrink(v.world_scale);
+    const float inch = opengp_xr_inches_width(1.0f, 16.0f / 9.0f) / k;
+    float inches = std::min(v.screen_width / inch, kXrWindowInches);
+    if (w::row_slider({"Tama\xC3\xB1o", "La diagonal de la ventana 3D: hasta 60 pulgadas."}, &inches, 15.0f, kXrWindowInches, 1.0f, "%.0f\""))
+      v.screen_width = inches * inch;
+    float metres = v.screen_distance * k;
+    if (w::row_slider({"Distancia", "A qu\xC3\xA9 distancia est\xC3\xA1 de ti."}, &metres, 0.5f, 5.0f, 0.1f, "%.1f m"))
+      v.screen_distance = metres / k;
+  }
   static const std::vector<std::string> kRates = {"72 Hz", "80 Hz", "90 Hz", "120 Hz"};
   static constexpr float kRateValues[] = {72.0f, 80.0f, 90.0f, 120.0f};
   int rate = 2;

@@ -123,6 +123,9 @@ bool load_settings(const std::string& path, Settings* settings, std::string* err
   s.xr_frame_skip = video["xr_frame_skip"].value_or(s.xr_frame_skip);
   s.gpu_thread = video["gpu_thread"].value_or(s.gpu_thread);
   s.xr_dynamic_resolution = video["xr_dynamic_resolution"].value_or(s.xr_dynamic_resolution);
+  s.xr_30 = video["xr_30"].value_or(s.xr_30);
+  s.xr_window_30 = video["xr_window_30"].value_or(s.xr_window_30);
+  if (const auto msaa = video["xr_msaa"].value<int64_t>()) s.xr_msaa = *msaa >= 4 ? 4 : *msaa >= 2 ? 2 : 0;
   s.vsync = video["vsync"].value_or(s.vsync);
   s.even_pacing = video["even_pacing"].value_or(s.even_pacing);
   s.volume = std::clamp(root["audio"]["volume"].value_or(s.volume), 0, 100);
@@ -180,9 +183,12 @@ bool save_settings(const std::string& path, const Settings& s, std::string* erro
          "gpu_thread = "
       << (s.gpu_thread ? "true" : "false")
       << "\n"
-         "# Meta Quest: xr_resolution is the most; lower (to 1.5) while the GPU is too late.\n"
+         "# Meta Quest: xr_resolution is the most; lower (to 1.5, 1 in the window) while the GPU is too late.\n"
          "xr_dynamic_resolution = "
-      << (s.xr_dynamic_resolution ? "true" : "false") << "\nvsync = " << (s.vsync ? "true" : "false")
+      << (s.xr_dynamic_resolution ? "true" : "false")
+      << "\n# Meta Quest: smoother edges in the window and the immersive mode: 0, 2 or 4 samples a pixel.\nxr_msaa = "
+      << s.xr_msaa << "\n# Meta Quest: 30 pictures a second in the races, with more time for each: immersive (up to 2.5x), the 3D window (up to 2x; 60 else, up to 1.25x).\nxr_30 = "
+      << (s.xr_30 ? "true" : "false") << "\nxr_window_30 = " << (s.xr_window_30 ? "true" : "false") << "\nvsync = " << (s.vsync ? "true" : "false")
       << "\n"
          "# Show each frame on the game's own 60 Hz tick, as the cabinet's display does: evenly\n"
          "# spaced frames (smoother with FreeSync or G-Sync), about half a frame later.\n"

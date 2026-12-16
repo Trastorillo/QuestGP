@@ -105,7 +105,15 @@ void main() {
     v_depthfn = vec3(immersive.z > 0.0 ? max(-immersive.w / immersive.z, 1e-4) : 1e-4, immersive.z, immersive.w);
     pos = view_proj * vec4(v * immersive.y, 1.0);
     pos.z = 0.5 * pos.w;
-    if (stereo.y != 0.0) {
+    if (stereo.y > 1.5) {
+      // The game's depth function (a + b / distance) of the eye's own
+      // distance along its axis, the clip w: the one that is affine across
+      // the picture, so it is exact inside a triangle of any size with the
+      // GPU's early depth test kept (per fragment cost 13 % of the GPU's time;
+      // the distance from the game camera per vertex hid parts of the near
+      // track). stereo.zw: that function for this draw (Renderer::push_stereo).
+      pos.z = stereo.z * pos.w + stereo.w;
+    } else if (stereo.y != 0.0) {
       // Far from the camera (gx::DrawCmd::near_camera false): per vertex is
       // close enough, and keeps the GPU's early depth test.
       float r = max(length(v), 1e-4);

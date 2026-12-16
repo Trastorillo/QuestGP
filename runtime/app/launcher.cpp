@@ -317,6 +317,9 @@ Settings settings_to_save(const Settings& file, const Settings& start, const Set
   OPENGP_KEEP_CHANGE(xr_frame_skip);
   OPENGP_KEEP_CHANGE(gpu_thread);
   OPENGP_KEEP_CHANGE(xr_dynamic_resolution);
+  OPENGP_KEEP_CHANGE(xr_msaa);
+  OPENGP_KEEP_CHANGE(xr_30);
+  OPENGP_KEEP_CHANGE(xr_window_30);
   OPENGP_KEEP_CHANGE(vsync);
   OPENGP_KEEP_CHANGE(even_pacing);
   OPENGP_KEEP_CHANGE(volume);
@@ -943,8 +946,14 @@ int run(const Game& game, int argc, char** argv) {
                               : static_cast<float>(internal_scale(settings.internal_resolution, xr ? std::min(ph, 960) : ph));
       xr_scale_max = xr_scale = scale;
       xr_dynres.reset(scale);
-      xr_dynres.set_top(std::min(xr_scale_max, xr_scale_cap));
-      renderer.set_scale(scale);
+      xr_dynres.set_top(std::min(xr_scale_max, xr_scale_cap), xr_dynres.floor());
+      // In the immersive mode, not from 60 pictures a second at the most: the
+      // GPU fell behind for seconds at each change of a setting.
+      if (xr && settings.xr_dynamic_resolution && xr_dynres.floor() >= 1.5f) {
+        xr_dynres.enter_immersive();
+        xr_scale = xr_dynres.scale();
+      }
+      renderer.set_scale(xr_scale);
       applied = settings;
       applied_width = pw, applied_height = ph;
     };
@@ -1098,21 +1107,51 @@ int run(const Game& game, int argc, char** argv) {
           // (gx::Frontend::set_widescreen). Immersive: the eyes' field instead.
           {
             const AspectRatio wide = settings.aspect == AspectRatio::Auto ? AspectRatio::Wide16x9 : settings.aspect;
-            const u32 side = mode == 2 ? 0u : widescreen_side(wide, 0, 0);
+            // The added side in eights of pixels: the scale goes in eighths
+            // (app/xr_dynres.h), so the game's 640 begin at a whole host
+            // pixel at every step. At 107 (16:9) and 1.5x they began at half
+            // of one, and the copy of the kart's shadow map mixed its white
+            // edge with what lies beside it: clamped, that edge shaded the
+            // road far past the map, following the kart.
+            const u32 side = mode == 2 ? 0u : (widescreen_side(wide, 0, 0) + 4u) / 8u * 8u;
             machine.gpu().frontend().set_widescreen(side);
             opengp_xr_set_aspect((640.0f + 2.0f * static_cast<float>(side)) / 480.0f);
-            // The screen's angle (its width and distance scale together with
+            // The flat screen's angle (its width and distance scale together with
             // the world scale), at about 25 display pixels a degree (Quest 3),
             // at most the image's width; a quarter more (supersampled: the GPU
             // has room for it, and the ladder lowers it when not), in eighths
             // like the ladder's steps (app/xr_dynres.h). Looked at once
             // a second, so that resizing it does not change the scale each frame.
+            // 30 pictures a second, if chosen, in the races only (the menus
+            // answer better at 60, and cost little; the flat screen, drawn
+            // once, too).
+            const bool slow = mode == 2 ? settings.xr_30 : mode == 1 && settings.xr_window_30;
+            const bool pace_changed = xr_dynres.set_fastest(slow && on_track ? 2 : 0);
+            xr_dynres.set_hold_60(mode == 1 && on_track && !slow);
+            if (pace_changed) {
+              if (mode == 2) xr_dynres.enter_immersive();
+              else xr_dynres.reset(std::min(xr_scale, xr_dynres.top()));
+              xr_dynres.leave_fixed();
+              if (settings.xr_dynamic_resolution) {
+                xr_scale = xr_dynres.scale();
+                renderer.set_scale(xr_scale);
+              }
+              std::fprintf(stderr, "[video] pictures a second: %s\n",
+                           !on_track ? "automatic (off the track)" : slow ? "30 fixed" : "60");
+            }
             static auto next_cap = std::chrono::steady_clock::now();
-            if (const auto t = std::chrono::steady_clock::now(); t >= next_cap) {
+            static int cap_mode = -1;  // the mode the scale is for
+            if (const auto t = std::chrono::steady_clock::now(); t >= next_cap || mode != cap_mode || pace_changed) {
               next_cap = t + std::chrono::seconds(1);
-              // Immersive: 2.25x at most (2.5x keeps the GPU from 30 pictures a second).
-              float cap = mode == 2 ? 2.25f : 8.0f;
-              if (mode != 2 && now.screen_distance > 0.0f) {
+              // Immersive: 2.5x at most with 30 pictures a second (2.25x came to
+              // 70-78 % of the GPU's time there; the ladder finds what fits).
+              float cap = mode == 2 ? (settings.xr_30 ? 2.5f : 2.25f) : 8.0f;
+              // The 3D window, drawn twice: more with 30 pictures a second, in
+              // the races (app/xr_view.h).
+              if (mode == 1) {
+                cap = slow && on_track ? kXrWindowScale30 : kXrWindowScale;
+              } else if (mode == 0 && now.screen_distance > 0.0f) {
+                const float aspect = (640.0f + 2.0f * static_cast<float>(side)) / 480.0f;
                 const float degrees = 2.0f * std::atan(now.screen_width / (2.0f * now.screen_distance)) * 57.29578f;
                 const float pixels = std::min(degrees * 25.0f, static_cast<float>(xr_width));
                 cap = std::max(1.0f, std::round(pixels * 1.25f / (640.0f + 2.0f * static_cast<float>(side)) * 8.0f) / 8.0f);
@@ -1122,11 +1161,26 @@ int run(const Game& game, int argc, char** argv) {
                 xr_scale_cap = cap;
               }
               const float top = std::min(xr_scale_max, xr_scale_cap);
-              xr_dynres.set_top(top);
+              // (the window's floor is lower: the same sharpness takes fewer pixels)
+              xr_dynres.set_top(top, mode == 2 ? 1.5f : 1.0f);
+              const bool race = mode == 2 && cap_mode != 2;
+              if (race) xr_dynres.enter_immersive();
+              // The window's race at 30: about where it settles, at once.
+              const bool window_race = pace_changed && mode == 1 && xr_dynres.fastest() >= 2;
+              if (window_race) xr_dynres.reset(std::min(1.5f, top));
+              cap_mode = mode;
+              if (settings.xr_dynamic_resolution && (race || window_race || xr_scale < xr_dynres.floor())) {
+                xr_scale = xr_dynres.scale();
+                renderer.set_scale(xr_scale);
+              }
               if (xr_scale > top || (!settings.xr_dynamic_resolution && xr_scale != top)) {
                 xr_scale = top;
                 xr_dynres.reset(top);
+                // (a race's end leaves the immersive scale for the window's here)
+                if (pace_changed) xr_dynres.leave_fixed();
                 renderer.set_scale(top);
+                std::fprintf(stderr, "[video] headset: to %gx at %d pictures/s (the most shown now)\n",
+                             static_cast<double>(top), XrDynres::kRateFps[xr_dynres.rate()]);
               }
             }
           }
@@ -1141,18 +1195,19 @@ int run(const Game& game, int argc, char** argv) {
           renderer.set_debug_no_depth(now.debug_depth == 1);
           renderer.set_face_cull(now.face_cull);
           {
-            // xr.ini debug_depth = 2: the depth per vertex; 3: per pixel and
+            // xr.ini debug_depth = 2: the depth per pixel; 3: per pixel and
             // per vertex in turn, 15 s each (to compare what they cost).
-            static bool last_pixel_depth = true;
+            static bool last_pixel_depth = false;
             const auto secs = std::chrono::duration_cast<std::chrono::seconds>(
                 std::chrono::steady_clock::now().time_since_epoch()).count();
-            const bool pixel_depth = now.debug_depth == 2 ? false : now.debug_depth == 3 ? (secs / 15) % 2 == 0 : true;
+            const bool pixel_depth = now.debug_depth == 2 || (now.debug_depth == 3 && (secs / 15) % 2 == 0);
             if (pixel_depth != last_pixel_depth)
               std::fprintf(stderr, "[video] immersive depth per %s\n", pixel_depth ? "pixel" : "vertex");
             last_pixel_depth = pixel_depth;
             renderer.set_pixel_depth(pixel_depth);
           }
           renderer.set_eye_depth(now.reprojection != 0 && now.mode != 0);
+          renderer.set_msaa(settings.xr_msaa);
           // Immersive: the latest eyes; the kart 1.6 m away at world scale 1.
           OpengpXrEyes eyes{};
           // The 3D window (mode 1): the same path, through the window, the
@@ -1327,7 +1382,7 @@ int run(const Game& game, int argc, char** argv) {
       // (The rate: app/xr_dynres.h, judged with the resolution below.)
       constexpr const int* kRateNum = XrDynres::kRateNum;
       constexpr const int* kRateDen = XrDynres::kRateDen;
-      const int rate = xr && settings.xr_dynamic_resolution ? xr_dynres.rate() : 0;
+      const int rate = !xr ? 0 : settings.xr_dynamic_resolution ? xr_dynres.rate() : xr_dynres.fastest();
       static int credit = 0;
       static unsigned skipped_in_row = 0;
       if (frame->xfb) credit = std::min(credit + kRateNum[rate], kRateNum[rate] + kRateDen[rate]);
@@ -1360,7 +1415,8 @@ int run(const Game& game, int argc, char** argv) {
         static unsigned frames = 0, skipped = 0;
         static u64 drawn_ns = 0;
         static unsigned gpu_serial = 0, gpu_readings = 0;
-        static float gpu_app = 0.0f, gpu_compositor = 0.0f, gpu_util = 0.0f;
+        static float gpu_app = 0.0f, gpu_compositor = 0.0f, gpu_util = 0.0f, gpu_layer = 0.0f;
+        static unsigned layer_readings = 0;
         static auto window_start = std::chrono::steady_clock::now();
         static auto next_log = window_start + std::chrono::seconds(10);
         ++frames;
@@ -1375,6 +1431,10 @@ int run(const Game& game, int argc, char** argv) {
           gpu_app += gpu.app_ms;
           gpu_compositor += gpu.compositor_ms;
           gpu_util += std::max(gpu.utilization, 0.0f);
+          if (gpu.layer_ms >= 0.0f) {
+            gpu_layer += gpu.layer_ms;
+            ++layer_readings;
+          }
         }
 #endif
         const auto now = std::chrono::steady_clock::now();
@@ -1397,19 +1457,40 @@ int run(const Game& game, int argc, char** argv) {
             w.app_ms = gpu_app / static_cast<float>(gpu_readings);
             w.compositor_ms = gpu_compositor / static_cast<float>(gpu_readings);
             w.utilization = gpu_util / static_cast<float>(gpu_readings);
+            if (layer_readings) w.layer_ms = gpu_layer / static_cast<float>(layer_readings);
           }
 #endif
           const float old_scale = xr_dynres.scale();
           const int old_rate = xr_dynres.rate();
+          // Diagnosis (xr.ini debug_depth = 3): the game's GPU time for each
+          // picture of 1x, with the near draws' depth per pixel and per vertex.
+          // (the immersive mode only: its floor; not the 2 s after a switch)
+          {
+            static bool was = false;
+            static int settle = 0, count[2] = {};
+            static double sum[2] = {};
+            const bool pixel = renderer.pixel_depth();
+            if (pixel != was) settle = 4;
+            was = pixel;
+            if (settle > 0) {
+              --settle;
+            } else if (w.gpu && w.layer_ms >= 0.0f && w.utilization >= 0.5f && xr_dynres.floor() >= 1.5f) {
+              sum[pixel] += (w.app_ms - w.layer_ms) * w.refresh / XrDynres::kRateFps[old_rate] / (old_scale * old_scale);
+              if (++count[pixel] % 20 == 0 && count[0] && count[1])
+                std::fprintf(stderr, "[depth] GPU ms a picture at 1x: per pixel %.3f (%d), per vertex %.3f (%d)\n",
+                             sum[1] / count[1], count[1], sum[0] / count[0], count[0]);
+            }
+          }
           const char* why = "";
           const double t = std::chrono::duration<double>(now.time_since_epoch()).count();
           if (xr_dynres.judge(w, t, &why)) {
             std::fprintf(stderr,
-                         "[video] headset: %gx at %d pictures/s -> %gx at %d (%s: GPU %.2f ms + compositor %.2f ms of "
-                         "%.2f, load %.0f %%, busy %.0f %%; %u of %u frames skipped, %.1f ms; headset %.0f fps)\n",
+                         "[video] headset: %gx at %d pictures/s -> %gx at %d (%s: GPU %.2f ms (layer %.2f) + compositor "
+                         "%.2f ms of %.2f, load %.0f %%, busy %.0f %%; %u of %u frames skipped, %.1f ms; headset %.0f fps)\n",
                          static_cast<double>(old_scale), XrDynres::kRateFps[old_rate],
                          static_cast<double>(xr_dynres.scale()), XrDynres::kRateFps[xr_dynres.rate()], why,
-                         static_cast<double>(w.app_ms), static_cast<double>(w.compositor_ms),
+                         static_cast<double>(w.app_ms), static_cast<double>(w.layer_ms),
+                         static_cast<double>(w.compositor_ms),
                          1000.0 / static_cast<double>(w.refresh), static_cast<double>(xr_dynres.load()) * 100.0,
                          static_cast<double>(w.utilization) * 100.0, skipped, frames, w.drawn_ms,
                          static_cast<double>(w.headset_fps));
@@ -1422,20 +1503,24 @@ int run(const Game& game, int argc, char** argv) {
           if (now >= next_log) {
             next_log = now + std::chrono::seconds(10);
             std::fprintf(stderr,
-                         "[video] headset: %gx (top %gx, %gx before fewer pictures) at %d pictures/s; GPU %.2f ms + "
-                         "compositor %.2f ms of %.2f (load %.0f %%), busy %.0f %%; %u of %u frames skipped; headset "
-                         "%.0f fps\n",
+                         "[video] headset: %gx (top %gx, floor %gx) at %d pictures/s; GPU %.2f ms (layer "
+                         "%.2f) + compositor %.2f ms of %.2f (load %.0f %%), busy %.0f %%; %u of %u frames skipped; "
+                         "headset %.0f fps; msaa %u, the game's %.1f ms a picture\n",
                          static_cast<double>(xr_dynres.scale()), static_cast<double>(xr_dynres.top()),
-                         static_cast<double>(xr_dynres.trim()), XrDynres::kRateFps[xr_dynres.rate()],
-                         static_cast<double>(w.app_ms), static_cast<double>(w.compositor_ms),
+                         static_cast<double>(xr_dynres.floor()), XrDynres::kRateFps[xr_dynres.rate()],
+                         static_cast<double>(w.app_ms), static_cast<double>(w.layer_ms),
+                         static_cast<double>(w.compositor_ms),
                          1000.0 / static_cast<double>(w.refresh), static_cast<double>(xr_dynres.load()) * 100.0,
                          static_cast<double>(w.utilization) * 100.0, skipped, frames,
-                         static_cast<double>(w.headset_fps));
+                         static_cast<double>(w.headset_fps), renderer.msaa(),
+                         static_cast<double>((w.app_ms - std::max(w.layer_ms, 0.0f)) * w.refresh) /
+                             XrDynres::kRateFps[xr_dynres.rate()]);
           }
           frames = skipped = 0;
           drawn_ns = 0;
           gpu_readings = 0;
-          gpu_app = gpu_compositor = gpu_util = 0.0f;
+          gpu_app = gpu_compositor = gpu_util = gpu_layer = 0.0f;
+          layer_readings = 0;
         }
       }
       if (frame->xfb) {
@@ -1455,6 +1540,24 @@ int run(const Game& game, int argc, char** argv) {
                        renderer.specialised_ready(), renderer.specialised_queued(),
                        static_cast<unsigned long long>(renderer.frames_skipped()),
                        static_cast<unsigned long long>(renderer.xr_shared_dropped()));
+          // The EFB's render passes per frame drawn (each loads the EFB into
+          // the GPU's tiles unless it begins cleared, and stores it), and the
+          // game's clears folded into a pass's start.
+          {
+            static u64 l_passes = 0, l_cleared = 0, l_folded = 0, l_frames = 0, l_msaa = 0, l_rebuilt = 0;
+            const u64 passes = renderer.efb_passes(), cleared = renderer.efb_passes_cleared(),
+                      folded = renderer.clears_folded(), drawn = g_rendered.load();
+            if (l_frames && drawn > l_frames) {
+              const double n = static_cast<double>(drawn - l_frames);
+              std::fprintf(stderr,
+                           "[efb] per frame: %.1f passes (%.1f begun cleared, the rest load the EFB), %.1f clears folded, "
+                           "%.1f rebuilt, %.1f passes multisampled\n",
+                           (passes - l_passes) / n, (cleared - l_cleared) / n, (folded - l_folded) / n,
+                           (renderer.clears_rebuilt() - l_rebuilt) / n, (renderer.efb_passes_msaa() - l_msaa) / n);
+            }
+            l_passes = passes, l_cleared = cleared, l_folded = folded, l_frames = drawn;
+            l_rebuilt = renderer.clears_rebuilt(), l_msaa = renderer.efb_passes_msaa();
+          }
           // Where the time goes: the game's pictures against its retraces
           // (fewer: the emulated CPU is behind, or the game itself draws at
           // half rate), and the render thread's share drawing and waiting.

@@ -71,6 +71,20 @@ the settings (`settings.toml`, `controls.toml`), saves and cards, as in a deskto
 They are OpenGP's gamepad bindings (`user/controls.toml`, `[gamepad]`): the controllers appear
 as an SDL gamepad called "Meta Quest Touch".
 
+### Resolution and pictures a second
+
+In the menu's VR page (saved in `user/settings.toml`, `[video]`). In the races, by default, the
+game is drawn 30 times a second, which leaves more time for each picture; the headset keeps its
+own rate and reprojects. The resolution chosen is the most: it goes down by itself when the GPU is
+late, and back up.
+
+| Setting | Values | Default |
+|---------|--------|---------|
+| `xr_resolution` | times 640x528, the most | 2.5 |
+| `xr_30` | immersive: `true` 30 a second, up to 2.5x; `false` 60 or 45, up to 2.25x | `true` |
+| `xr_window_30` | 3D window: `true` 30 a second, up to 2x; `false` 60, up to 1.25x | `true` |
+| `xr_msaa` | smoother edges: 0, 2 or 4 samples a pixel | 4 |
+
 ### `user/xr.ini`
 
 Optional, read at start:

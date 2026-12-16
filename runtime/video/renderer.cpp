@@ -171,6 +171,7 @@ Renderer::~Renderer() {
     if (s) SDL_ReleaseGPUShader(device_, s);
   for (SDL_GPUSampler* s : {linear_, nearest_})
     if (s) SDL_ReleaseGPUSampler(device_, s);
+  release_msaa();
   for (SDL_GPUTexture* t : {efb_color_, efb_depth_, white_, read_color_, read_depth_})
     if (t) SDL_ReleaseGPUTexture(device_, t);
   if (vertex_buffer_) SDL_ReleaseGPUBuffer(device_, vertex_buffer_);
@@ -448,6 +449,8 @@ bool Renderer::resize_efb(u32 width) {
   if (efb_eyez_) SDL_ReleaseGPUTexture(device_, efb_eyez_);
   efb_eyez_ = nullptr;
   eyez_initialised_ = false;
+  release_msaa();
+  last_full_valid_ = false;
   scale_ = scale;
   efb_logical_width_ = width;
   efb_width_ = static_cast<u32>(std::lround(width * scale_));
@@ -763,13 +766,16 @@ SDL_GPUGraphicsPipeline* Renderer::make_tev_pipeline(u32 k, SDL_GPUShader* fragm
           : 0;
   p.target_info.color_target_descriptions = targets;
   p.target_info.num_color_targets = field(k, 31, 1) ? 2 : 1;
+  // Bits 25-26 (not GX bits): the pass's samples (log2).
+  p.multisample_state.sample_count = static_cast<SDL_GPUSampleCount>(field(k, 25, 2));
   p.target_info.depth_stencil_format = kDepthFormat;
   p.target_info.has_depth_stencil_target = true;
   return SDL_CreateGPUGraphicsPipeline(device_, &p);
 }
 
 SDL_GPUGraphicsPipeline* Renderer::clear_pipeline(bool color, bool alpha, bool depth) {
-  const u32 key = u32{color} | (u32{alpha} << 1) | (u32{depth} << 2) | (u32{mrt_} << 3);
+  const u32 key = u32{color} | (u32{alpha} << 1) | (u32{depth} << 2) | (u32{mrt_} << 3) |
+                  ((msaa_pass_ ? msaa_bits_ : 0u) << 4);
   if (auto it = clear_pipelines_.find(key); it != clear_pipelines_.end()) return it->second;
   SDL_GPUColorTargetDescription target{};
   target.format = kColorFormat;
@@ -793,6 +799,7 @@ SDL_GPUGraphicsPipeline* Renderer::clear_pipeline(bool color, bool alpha, bool d
   targets[1].blend_state.color_write_mask = depth ? SDL_GPU_COLORCOMPONENT_R : 0;
   p.target_info.color_target_descriptions = targets;
   p.target_info.num_color_targets = mrt_ ? 2 : 1;
+  p.multisample_state.sample_count = static_cast<SDL_GPUSampleCount>(msaa_pass_ ? msaa_bits_ : 0u);
   p.target_info.depth_stencil_format = kDepthFormat;
   p.target_info.has_depth_stencil_target = true;
   SDL_GPUGraphicsPipeline* pipeline = SDL_CreateGPUGraphicsPipeline(device_, &p);
@@ -924,29 +931,93 @@ bool Renderer::upload(SDL_GPUCommandBuffer* cmd, const gx::Frame& f) {
   return true;
 }
 
+bool Renderer::can_fold(const gx::ClearCmd& c, const gx::CopyCmd* after_xfb_copy) const {
+  // Colour and alpha together (or alpha that is never read), or neither.
+  const bool whole_colour = c.color && (c.alpha || !c.efb_alpha);
+  if ((c.color && !whole_colour) || (!c.color && c.alpha) || !(c.color || c.depth)) return false;
+  if (c.x != 0 || c.y != 0 || c.width < efb_logical_width_) return false;
+  const bool picture = after_xfb_copy && after_xfb_copy->src_x == 0 && after_xfb_copy->src_y == 0 &&
+                       after_xfb_copy->src_height == c.height && c.height >= gx::kEfbHeight * 3 / 4;
+  return c.height >= gx::kEfbHeight || picture;
+}
+
+const gx::CopyCmd* Renderer::xfb_copy_before(const gx::Frame& f, std::size_t i) {
+  if (i == 0 || !f.xfb) return nullptr;
+  const gx::Command& prev = f.commands[i - 1];
+  return prev.type == gx::Command::Type::Copy && f.copies[prev.index].dest == f.xfb ? &f.copies[prev.index] : nullptr;
+}
+
+bool Renderer::fold_clear(const gx::ClearCmd& c, const gx::CopyCmd* after_xfb_copy) {
+  if (pass_ || !can_fold(c, after_xfb_copy)) return false;
+  if (c.color) {
+    pending_clear_.color = true;
+    for (int i = 0; i < 4; ++i) pending_clear_.rgba[i] = static_cast<float>((c.rgba >> (8 * i)) & 0xFF) / 255.0f;
+    if (!c.efb_alpha) pending_clear_.rgba[3] = 1.0f;
+  }
+  if (c.depth) {
+    pending_clear_.depth = true;
+    pending_clear_.z = c.z;
+  }
+  ++clears_folded_;
+  return true;
+}
+
+void Renderer::flush_clear(SDL_GPUCommandBuffer* cmd) {
+  if (!pending_clear_.color && !pending_clear_.depth) return;
+  begin_efb(cmd);
+  end_pass();
+}
+
 void Renderer::begin_efb(SDL_GPUCommandBuffer* cmd) {
   if (pass_ && pass_is_efb_) return;
   end_pass();
+  // A folded clear (fold_clear) is this pass's start.
+  const PendingClear folded = pending_clear_;
+  pending_clear_ = {};
+  ++efb_passes_;
+  if (folded.color && folded.depth) {
+    ++efb_passes_cleared_;
+    last_full_ = folded;
+    last_full_valid_ = true;
+    std::memset(touched_, 0, sizeof(touched_));
+  }
+  msaa_pass_ = msaa_want_ && folded.color && folded.depth && msaa_textures();
   SDL_GPUColorTargetInfo color{};
   color.texture = efb_color_;
-  color.load_op = efb_initialised_ ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
-  color.clear_color = {0, 0, 0, 1};
+  color.load_op = folded.color ? SDL_GPU_LOADOP_CLEAR : efb_initialised_ ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+  color.clear_color = folded.color ? SDL_FColor{folded.rgba[0], folded.rgba[1], folded.rgba[2], folded.rgba[3]}
+                                   : SDL_FColor{0, 0, 0, 1};
   color.store_op = SDL_GPU_STOREOP_STORE;
   SDL_GPUDepthStencilTargetInfo depth{};
   depth.texture = efb_depth_;
-  depth.load_op = efb_initialised_ ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
-  depth.clear_depth = 1.0f;
+  depth.load_op = folded.depth ? SDL_GPU_LOADOP_CLEAR : efb_initialised_ ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+  depth.clear_depth = folded.depth ? folded.z : 1.0f;
   depth.store_op = SDL_GPU_STOREOP_STORE;
   depth.stencil_load_op = SDL_GPU_LOADOP_DONT_CARE;
   depth.stencil_store_op = SDL_GPU_STOREOP_DONT_CARE;
   efb_initialised_ = true;
+  if (msaa_pass_) {
+    ++efb_passes_msaa_;
+    last_full_valid_ = false;  // (the EFB's own depth does not follow)
+    color.resolve_texture = efb_color_;
+    color.texture = msaa_color_;
+    color.store_op = SDL_GPU_STOREOP_RESOLVE;
+    depth.texture = msaa_depth_;
+    depth.store_op = SDL_GPU_STOREOP_DONT_CARE;
+  }
   // The eyes' depth (mrt_): the second target, kept as the colour is.
   SDL_GPUColorTargetInfo targets[2] = {color, {}};
   if (mrt_) {
     targets[1].texture = efb_eyez_;
-    targets[1].load_op = eyez_initialised_ ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
+    // (the game's depth clears clear it too, to nothing)
+    targets[1].load_op = eyez_initialised_ && !folded.depth ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR;
     targets[1].clear_color = {0, 0, 0, 0};
     targets[1].store_op = SDL_GPU_STOREOP_STORE;
+    if (msaa_pass_) {
+      targets[1].resolve_texture = efb_eyez_;
+      targets[1].texture = msaa_eyez_;
+      targets[1].store_op = SDL_GPU_STOREOP_RESOLVE;
+    }
     eyez_initialised_ = true;
   }
   pass_ = SDL_BeginGPURenderPass(cmd, targets, mrt_ ? 2 : 1, &depth);
@@ -972,6 +1043,169 @@ void Renderer::end_pass() {
   if (pass_) SDL_EndGPURenderPass(pass_);
   pass_ = nullptr;
   pass_is_efb_ = false;
+  msaa_pass_ = false;
+}
+
+void Renderer::touch(int x, int y, int w, int h, bool color, bool alpha, bool depth) {
+  if (!last_full_valid_ || w <= 0 || h <= 0) return;
+  const bool written[3] = {color, alpha, depth};
+  for (int k = 0; k < 3; ++k) {
+    if (!written[k]) continue;
+    int(&t)[4] = touched_[k];
+    const bool none = t[2] <= t[0] || t[3] <= t[1];
+    t[0] = none ? x : std::min(t[0], x);
+    t[1] = none ? y : std::min(t[1], y);
+    t[2] = none ? x + w : std::max(t[2], x + w);
+    t[3] = none ? y + h : std::max(t[3], y + h);
+  }
+}
+
+bool Renderer::rebuild_clear(SDL_GPUCommandBuffer* cmd, const gx::ClearCmd& c) {
+  const auto no = [&](const char* why) {
+    rebuild_why_ = why;
+    return false;
+  };
+  if (pass_) return no("a pass is open");
+  if (pending_clear_.color || pending_clear_.depth) return no("another clear waits");
+  if (!last_full_valid_) return no("no whole clear before it");
+  const SDL_Rect r = scaled_rect(scale_, static_cast<int>(c.x), static_cast<int>(c.y), static_cast<int>(c.width),
+                                 static_cast<int>(c.height));
+  // (alpha the EFB does not have is never read)
+  const bool cleared[3] = {c.color, c.alpha || !c.efb_alpha, c.depth};
+  static constexpr const char* kLeft[3] = {"colour left", "alpha left", "depth left"};
+  static constexpr const char* kOutside[3] = {"colour outside it", "alpha outside it", "depth outside it"};
+  for (int k = 0; k < 3; ++k) {
+    const int(&t)[4] = touched_[k];
+    if (t[2] <= t[0] || t[3] <= t[1]) continue;
+    if (!cleared[k]) return no(kLeft[k]);
+    if (k == 1 && !c.efb_alpha) continue;
+    if (t[0] < r.x || t[1] < r.y || t[2] > r.x + r.w || t[3] > r.y + r.h) return no(kOutside[k]);
+  }
+  ++clears_rebuilt_;
+  rebuild_why_ = "rebuilt";
+  pending_clear_ = last_full_;
+  bool same = !c.depth || c.z == last_full_.z;
+  for (int i = 0; i < 4; ++i)
+    if (i < 3 ? c.color : c.alpha && c.efb_alpha)
+      same = same && static_cast<float>((c.rgba >> (8 * i)) & 0xFF) / 255.0f == last_full_.rgba[i];
+  if (same) return true;  // the whole is one clear again
+  begin_efb(cmd);
+  clear(c);
+  return true;
+}
+
+void Renderer::log_passes(const gx::Frame& f, const MsaaSpan& span) const {
+  using Type = gx::Command::Type;
+  std::string line;
+  char part[160];
+  for (std::size_t i = 0; i < f.commands.size() && line.size() < 900;) {
+    const gx::Command& c = f.commands[i];
+    if (i == span.begin && span.end > span.begin) line += " <msaa";
+    if (c.type == Type::Draw) {
+      u32 draws = 0, colour = 0, alpha = 0, depth = 0;
+      s32 box[4] = {1 << 20, 1 << 20, 0, 0};
+      for (; i < f.commands.size() && f.commands[i].type == Type::Draw; ++i, ++draws) {
+        const gx::DrawState& s = f.states[f.draws[f.commands[i].index].state];
+        colour += field(s.pipeline.bits, 15, 1);
+        alpha += field(s.pipeline.bits, 16, 1);
+        depth += field(s.pipeline.bits, 17, 1) & field(s.pipeline.bits, 21, 1);
+        box[0] = std::min(box[0], s.scissor[0]), box[1] = std::min(box[1], s.scissor[1]);
+        box[2] = std::max(box[2], s.scissor[0] + s.scissor[2]), box[3] = std::max(box[3], s.scissor[1] + s.scissor[3]);
+      }
+      std::snprintf(part, sizeof(part), " draws %u (c%u a%u z%u in %d,%d-%d,%d)", draws, colour, alpha, depth, box[0], box[1],
+                    box[2], box[3]);
+    } else if (c.type == Type::Copy) {
+      const gx::CopyCmd& q = f.copies[c.index];
+      std::snprintf(part, sizeof(part), " copy%s%s (%u,%u %ux%u)", q.dest == f.xfb ? " XFB" : "", q.depth ? " depth" : "",
+                    q.src_x, q.src_y, q.src_width, q.src_height);
+      ++i;
+    } else if (c.type == Type::Clear) {
+      const gx::ClearCmd& q = f.clears[c.index];
+      std::snprintf(part, sizeof(part), " clear %s%s%s%s (%u,%u %ux%u %08X z%.3f)", q.color ? "c" : "", q.alpha ? "a" : "",
+                    q.depth ? "z" : "", q.efb_alpha ? " +alpha" : "", q.x, q.y, q.width, q.height, q.rgba,
+                    static_cast<double>(q.z));
+      ++i;
+    } else {
+      std::snprintf(part, sizeof(part), " readback%s", f.readbacks[c.index]->depth ? " depth" : "");
+      ++i;
+    }
+    line += part;
+    if (i == span.end && span.end > span.begin) line += " >";
+  }
+  std::fprintf(stderr, "[passes] %s;%s\n", rebuild_why_, line.c_str());
+}
+
+void Renderer::set_msaa(u32 samples) {
+  u32 b = samples >= 4 ? 2 : samples >= 2 ? 1 : 0;
+  for (; b > 0; --b) {
+    const auto count = static_cast<SDL_GPUSampleCount>(b);
+    if (SDL_GPUTextureSupportsSampleCount(device_, kColorFormat, count) &&
+        SDL_GPUTextureSupportsSampleCount(device_, kDepthFormat, count) &&
+        SDL_GPUTextureSupportsSampleCount(device_, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, count))
+      break;
+  }
+  if (b == msaa_bits_) return;
+  release_msaa();
+  msaa_bits_ = b;
+  std::fprintf(stderr, "[video] the eyes' pictures: %u sample(s) a pixel (%u asked for)\n", 1u << b, samples);
+}
+
+void Renderer::release_msaa() {
+  for (SDL_GPUTexture** t : {&msaa_color_, &msaa_depth_, &msaa_eyez_}) {
+    if (*t) SDL_ReleaseGPUTexture(device_, *t);
+    *t = nullptr;
+  }
+}
+
+bool Renderer::msaa_textures() {
+  if (!msaa_bits_) return false;
+  const auto make = [&](SDL_GPUTexture*& out, SDL_GPUTextureFormat format, SDL_GPUTextureUsageFlags usage) {
+    if (out) return true;
+    SDL_GPUTextureCreateInfo t{};
+    t.type = SDL_GPU_TEXTURETYPE_2D;
+    t.format = format;
+    t.usage = usage;
+    t.width = efb_width_;
+    t.height = efb_height_;
+    t.layer_count_or_depth = 1;
+    t.num_levels = 1;
+    t.sample_count = static_cast<SDL_GPUSampleCount>(msaa_bits_);
+    out = SDL_CreateGPUTexture(device_, &t);
+    if (!out) std::fprintf(stderr, "[video] multisampled target: %s\n", SDL_GetError());
+    return out != nullptr;
+  };
+  return make(msaa_color_, kColorFormat, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET) &&
+         make(msaa_depth_, kDepthFormat, SDL_GPU_TEXTUREUSAGE_DEPTH_STENCIL_TARGET) &&
+         (!mrt_ || make(msaa_eyez_, SDL_GPU_TEXTUREFORMAT_R16_FLOAT, SDL_GPU_TEXTUREUSAGE_COLOR_TARGET));
+}
+
+Renderer::MsaaSpan Renderer::msaa_span(const gx::Frame& f) const {
+  using Type = gx::Command::Type;
+  if (!msaa_bits_ || !f.xfb) return {};
+  const std::size_t n = f.commands.size();
+  std::size_t x = n;
+  for (std::size_t i = 0; i < n; ++i) {
+    const gx::Command& c = f.commands[i];
+    if (c.type == Type::Readback && f.readbacks[c.index]->depth) return {};
+    if (c.type == Type::Copy && f.copies[c.index].dest == f.xfb) {
+      if (x != n) return {};
+      x = i;
+    }
+  }
+  // The picture's copy with its clear right after it: what follows does not
+  // read this pass's depth.
+  if (x + 1 >= n || f.commands[x + 1].type != Type::Clear) return {};
+  const gx::ClearCmd& after = f.clears[f.commands[x + 1].index];
+  if (!after.color || !after.depth || !can_fold(after, &f.copies[f.commands[x].index])) return {};
+  // Before it, copies of the finished picture's colours; before them, its draws.
+  std::size_t end = x;
+  while (end > 0 && f.commands[end - 1].type == Type::Copy) {
+    if (f.copies[f.commands[end - 1].index].depth) return {};
+    --end;
+  }
+  std::size_t begin = end;
+  while (begin > 0 && (f.commands[begin - 1].type == Type::Draw || f.commands[begin - 1].type == Type::Clear)) --begin;
+  return {begin, end};
 }
 
 void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
@@ -985,6 +1219,7 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   // Bit 29: the eye's depth written wherever the colour is, blended or not
   // (what is not the eye's 3D: the 2D on the window writes its "none").
   if (mrt_ && !(immersive_frame_ && eye_ != 0 && d.perspective && draw_to_picture_)) key.bits |= 1u << 29;
+  if (msaa_pass_) key.bits |= msaa_bits_ << 25;
   gx::PipelineKey memo_key = key;
   if (immersive_depth) key.bits |= 1u << 30;
   // The eye's own culling by facing (xr.ini face_cull: 1, -1 the other sense, 0 off).
@@ -996,8 +1231,9 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (eye_cull && face_cull_ < 0) eye_cull = 3 - eye_cull;
   key.bits |= eye_cull << 23;
   SDL_GPUGraphicsPipeline* pipeline = nullptr;
-  if (specialise_ && !msl_ && d.state < spec_memo_.size() && !immersive_depth && !eye_cull) {
-    SDL_GPUGraphicsPipeline*& memo = spec_memo_[d.state];
+  if (specialise_ && !msl_ && d.state < f.states.size() && !immersive_depth && !eye_cull) {
+    // (a state drawn both into a texture and into a multisampled picture: a pipeline for each)
+    SDL_GPUGraphicsPipeline*& memo = spec_memo_[d.state + (msaa_pass_ ? f.states.size() : 0)];
     if (memo == reinterpret_cast<SDL_GPUGraphicsPipeline*>(1)) memo = specialised(memo_key, f.uniforms[s.uniforms]);
     pipeline = memo;
   } else if (specialise_ && !msl_ && (immersive_depth || eye_cull)) {
@@ -1025,6 +1261,8 @@ void Renderer::draw(const gx::Frame& f, const gx::DrawCmd& d) {
   if (immersive_frame_ && !xr_window_ && eye_ != 0 && d.perspective && draw_to_picture_)
     scissor = {0, 0, static_cast<int>(efb_width_), static_cast<int>(efb_height_)};
   SDL_SetGPUScissor(pass_, &scissor);
+  touch(scissor.x, scissor.y, scissor.w, scissor.h, field(key.bits, 15, 1), field(key.bits, 16, 1),
+        field(key.bits, 17, 1) && field(key.bits, 21, 1));
   push_stereo(d);
 
   SDL_GPUTextureSamplerBinding bindings[8];
@@ -1072,7 +1310,33 @@ void Renderer::push_stereo(const gx::DrawCmd& d) {
     }
     u[10] = d.depth[0];
     u[11] = d.depth[1];
-    u[1] = d.near_camera ? 0.0f : 1.0f;  // far from the camera: the depth per vertex (tev.vert)
+    // The depth from the eye's distance (tev.vert); or, to compare, as before:
+    // from the game camera's, per fragment near it and per vertex far from it.
+    // (the model's is per fragment always, its vertices' anything in range)
+    const bool model = diorama_size_ > 0.0f && !xr_window_;
+    u[1] = model ? 0.0f : !pixel_depth_ ? 2.0f : d.near_camera ? 0.0f : 1.0f;
+    if (u[1] == 2.0f) {
+      // z = u[2] w + u[3]. The game's near plane is a millimetre from the
+      // eye (0.1 units, the kart at some 160): the depths begin at 16 times
+      // it instead, so what lies just before a wall (its windows) is told
+      // from it 16 times more finely than in the game. The same for all the
+      // draws, whose order stays the game's; a little room past the far
+      // plane. A draw the game keeps in front of the scene by its depth
+      // range (a far depth well under 1) stays in front of it.
+      const float a = d.depth[0], b = d.depth[1] * u[9];
+      const bool scene = a > 0.99f;
+      u[2] = scene ? (16.0f * a - 15.0f) / 1.0002f : 0.01f * a;
+      u[3] = scene ? 16.0f * b / 1.0002f : 0.01f * b;
+    }
+    if (d.depth[0] > 0.0f && d.depth[1] < 0.0f) {
+      static auto next_log = std::chrono::steady_clock::now();
+      if (const auto now = std::chrono::steady_clock::now(); now >= next_log) {
+        next_log = now + std::chrono::seconds(30);
+        std::fprintf(stderr, "[depth] the game's near plane: %.2f units, %.1f cm; function %.6f %+.4f / distance\n",
+                     static_cast<double>(-d.depth[1] / d.depth[0]), static_cast<double>(-d.depth[1] / d.depth[0] * u[9] * 100.0f),
+                     static_cast<double>(d.depth[0]), static_cast<double>(d.depth[1]));
+      }
+    }
     std::memcpy(&u[12], d.unproject, sizeof(d.unproject));
     // The eye's projection x view, then the picture's rectangle in the EFB:
     // x' = sx x + ox w, y' = sy y + oy w (rows 0 and 1 from rows 0, 1 and 3).
@@ -1162,6 +1426,7 @@ void Renderer::clear(const gx::ClearCmd& c) {
   SDL_Rect scissor = scaled_rect(scale_, static_cast<int>(c.x), static_cast<int>(c.y), static_cast<int>(c.width),
                                  static_cast<int>(c.height));
   SDL_SetGPUScissor(pass_, &scissor);
+  touch(scissor.x, scissor.y, scissor.w, scissor.h, c.color, c.alpha, c.depth);
   SDL_GPUCommandBuffer* cmd = cmd_;
   const FullscreenUniforms vs{{0, 0, 1, 1}, {c.z, 0, 0, 0}};
   SDL_PushGPUVertexUniformData(cmd, 0, &vs, sizeof(vs));
@@ -1174,6 +1439,7 @@ void Renderer::clear(const gx::ClearCmd& c) {
 }
 
 void Renderer::copy(SDL_GPUCommandBuffer* cmd, const gx::CopyCmd& c) {
+  flush_clear(cmd);
   end_pass();
   const u32 w = std::max(1u, static_cast<u32>(std::lround(c.width * scale_))),
             h = std::max(1u, static_cast<u32>(std::lround(c.height * scale_)));
@@ -1768,6 +2034,7 @@ void Renderer::read_efb(SDL_GPUCommandBuffer* cmd, std::shared_ptr<gx::EfbReadba
     return;
   }
 
+  flush_clear(cmd);
   end_pass();
   SDL_GPUColorTargetInfo color{};
   color.texture = target;
@@ -1895,7 +2162,7 @@ void Renderer::skip(const gx::Frame& f) {
   if (specialise_) {
     if (!spec_cache_loaded_) spec_cache_load();
     spec_collect();
-    spec_memo_.assign(f.states.size(), reinterpret_cast<SDL_GPUGraphicsPipeline*>(1));
+    spec_memo_.assign(2 * f.states.size(), reinterpret_cast<SDL_GPUGraphicsPipeline*>(1));
   }
   // Flat, one pass: the textures the next drawn frame may read.
   immersive_frame_ = false;
@@ -1912,6 +2179,7 @@ void Renderer::skip(const gx::Frame& f) {
         draw(f, f.draws[c.index]);
         break;
       case gx::Command::Type::Clear:
+        if (fold_clear(f.clears[c.index], nullptr) || rebuild_clear(cmd, f.clears[c.index])) break;
         begin_efb(cmd);
         clear(f.clears[c.index]);
         break;
@@ -1946,7 +2214,7 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   if (specialise_) {
     if (!spec_cache_loaded_) spec_cache_load();
     spec_collect();
-    spec_memo_.assign(f.states.size(), reinterpret_cast<SDL_GPUGraphicsPipeline*>(1));
+    spec_memo_.assign(2 * f.states.size(), reinterpret_cast<SDL_GPUGraphicsPipeline*>(1));
   }
 
   // The headset's 3D screen: the frame's commands are played once per eye
@@ -2061,9 +2329,12 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
   if (stereo || camera) mark_picture(f);
   else to_picture_.assign(f.commands.size(), true);
   auto xfb = textures_.end();
+  const MsaaSpan span = stereo && immersive_frame_ ? msaa_span(f) : MsaaSpan{};
   for (int pass = 0; pass < passes; ++pass) {
     eye_ = stereo ? (pass == 0 ? -1 : 1) : 0;
     for (const gx::Command& c : f.commands) {
+      const std::size_t at = static_cast<std::size_t>(&c - f.commands.data());
+      msaa_want_ = at >= span.begin && at < span.end;
       switch (c.type) {
         case gx::Command::Type::Draw:
           begin_efb(cmd);
@@ -2071,6 +2342,9 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
           draw(f, f.draws[c.index]);
           break;
         case gx::Command::Type::Clear:
+          if (fold_clear(f.clears[c.index], xfb_copy_before(f, &c - f.commands.data())) ||
+              rebuild_clear(cmd, f.clears[c.index]))
+            break;
           begin_efb(cmd);
           clear(f.clears[c.index]);
           break;
@@ -2086,11 +2360,19 @@ void Renderer::render(const gx::Frame& f, Image* capture_image, bool present_xfb
       }
     }
     draw_to_picture_ = true;
+    msaa_want_ = false;
     end_pass();
     xfb = f.xfb ? textures_.find(f.xfb) : textures_.end();
     if (stereo && xfb != textures_.end() && xfb->second.texture) {
       present(cmd, &xfb->second, f.xfb_aspect, eye_, pass == passes - 1);
       if (pass == 0) keep_left_xfb(cmd, xfb->second);
+    }
+  }
+  if (stereo && immersive_frame_) {
+    static auto next_log = std::chrono::steady_clock::now();
+    if (const auto now = std::chrono::steady_clock::now(); now >= next_log) {
+      next_log = now + std::chrono::seconds(10);
+      log_passes(f, span);
     }
   }
   last_stereo_ = stereo;

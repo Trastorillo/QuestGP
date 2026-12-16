@@ -575,6 +575,7 @@ void Frontend::clear(u32 x, u32 y, u32 width, u32 height) {
   c.x = wide ? 0 : x + side_, c.y = y, c.width = wide ? efb_width() : width, c.height = height;
   c.color = bits(bp_[BP_BLENDMODE], 3, 1);
   c.alpha = bits(bp_[BP_BLENDMODE], 4, 1) && fmt == PixelFormat::RGBA6_Z24;
+  c.efb_alpha = fmt == PixelFormat::RGBA6_Z24;
   c.depth = bits(bp_[BP_ZMODE], 4, 1);
   const u32 ar = bp_[BP_CLEAR_AR], gb = bp_[BP_CLEAR_GB];
   c.rgba = bits(ar, 0, 8) | (bits(gb, 8, 8) << 8) | (bits(gb, 0, 8) << 16) | (bits(ar, 8, 8) << 24);
